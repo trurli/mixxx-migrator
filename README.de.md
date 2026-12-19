@@ -6,7 +6,10 @@ Synchronisiert die Mixxx-Datenbank (`mixxxdb.sqlite`) von Rechner B auf Rechner 
 Das Tool läuft auf **A**, nimmt eine bereits von **B** synchronisierte
 Datenbank-Datei (z. B. per Syncthing), schreibt die Pfade in den Tabellen
 `directories` und `track_locations` auf die korrekten Pfade von A um und kopiert
-das Ergebnis in den Settings-Ordner von A.
+das Ergebnis in den Settings-Ordner von A. Mit `--reverse` wird die Richtung
+vertauscht: Die lokale Datenbank wird auf eine zentrale Datenbankdatei in einem
+synchronisierten Ordner (z. B. Dropbox/Syncthing) kopiert, damit Änderungen nach
+einer Session zurückgespielt werden können (siehe unten).
 
 Nur Python-Standardbibliothek (Python >= 3.11, `tomllib`). Läuft auf **Linux,
 macOS und Windows** (Lock via `fcntl`/`msvcrt`, Prozessprüfung via `/proc` /
@@ -72,6 +75,37 @@ das Tool, ob ein Prozess namens `mixxx` läuft, und bricht mit Exit-Code 6 ab
 Der Datei-Sync der Musik und der DB von B nach A (z. B. Syncthing) ist **nicht**
 Teil dieses Tools.
 
+## Reverse-Sync: zentrale Datenbank in einem synchronisierten Ordner
+
+Liegt die Datenbankdatei selbst in einem zwischen Rechnern synchronisierten
+Ordner (Dropbox, Syncthing, ...), kann man nach einer Session die lokalen
+Änderungen zurückspielen:
+
+```bash
+python3 mixxx-migrator.py --reverse --source-db /pfad/zu/syncthing/mixxxdb.sqlite
+```
+
+`--reverse` vertauscht Quelle und Ziel des Kopiervorgangs: Die lokale Datenbank
+(`<settings_dir>/<db_filename>`) wird über die zentrale Datei kopiert. Ein Backup
+wird nach `backups/` neben die zentrale Datei gelegt, es werden nur die letzten
+`keep_backups` aufgehoben. Es werden keine Pfade umgeschrieben und keine
+Datei-Existenz geprüft — die zentrale Datei ist nur ein Transportfile zwischen
+den Rechnern. Auf dem nächsten Rechner passt ein normaler Vorwärts-Sync die
+Pfade wieder für diesen Rechner an:
+
+```
+Rechner A: Vorwärts-Sync -> Mixxx-Session -> --reverse
+Rechner B: Vorwärts-Sync -> Mixxx-Session -> --reverse
+...
+```
+
+Hinweis: Nach einem Reverse-Sync enthält die zentrale Datei die Pfade des
+zuletzt synchronisierenden Rechners. Ein Vorwärts-Sync auf einem anderen Rechner
+muss diese Pfade also mappen können: Bei je genau einem Directory auf beiden
+Seiten greift das automatische 1:1-Mapping, sonst ergänzt man auf dem empfangenden
+Rechner einen `path_map`-Eintrag für die Quell-Pfade. Die zentrale Datei darf nie
+direkt mit Mixxx geöffnet werden.
+
 ## Konfiguration
 
 Alle Optionen können in einer TOML-Datei gesetzt und per CLI überschrieben werden:
@@ -100,6 +134,7 @@ Siehe `mixxx-migrator.example.toml` für alle Optionen:
 | `source_db` | – (Pflicht) | Datenbank von Rechner B |
 | `keep_backups` | `5` | Anzahl aufgehobener Backups |
 | `dry_run` | `false` | nur anzeigen, nichts schreiben |
+| `reverse` | `false` | lokale DB mit Backup über die zentrale `--source-db`-Datei kopieren (Pfade werden beim nächsten Vorwärts-Sync angepasst) |
 | `expected_schema_version` | – | Soll-Schema-Version beider DBs |
 | `allow_schema_mismatch` | `false` | trotz Schema-Mismatch fortfahren |
 | `check_mixxx_running` | `true` | abbrechen, wenn ein `mixxx`-Prozess läuft |

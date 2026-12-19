@@ -22,6 +22,12 @@ the paths in `directories` and `track_locations` to the correct paths on A
 result into the settings folder of A. A backup is made before overwriting;
 the last N backups are kept.
 
+With `--reverse` the direction is swapped: the local database in the settings
+folder is copied over a central database file (e.g. in a Dropbox/Syncthing
+folder), with a backup next to that file. No paths are rewritten in reverse
+mode - they are adjusted again by the next forward sync on the receiving
+machine.
+
 Standard library only. Mixxx must not be running while this tool runs.
 
 Localized in English, German and French: --lang en|de|fr, config key `language`,
@@ -36,7 +42,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 
 EXIT_OK = 0
 EXIT_CONFIG = 2      # config/path errors, missing files
@@ -54,6 +60,7 @@ DEFAULTS = {
     "keep_backups": 5,
     "path_map": {},
     "dry_run": False,
+    "reverse": False,
     "expected_schema_version": None,
     "allow_schema_mismatch": False,
     "check_mixxx_running": True,
@@ -80,6 +87,8 @@ MESSAGES = {
         "help_check_files_exist": "After the rewrite, check that all track_locations files exist on this machine (default: on)",
         "help_no_check_files_exist": "Do not check whether the track files exist",
         "help_allow_missing_files": "Only warn (do not abort) when track files are missing",
+        "help_reverse": "Reverse mode: copy the local database (settings_dir) over the central database (--source-db), with backup. Paths are adjusted again at the next forward sync on the receiving machine",
+        "help_no_reverse": "Reset reverse mode from the config",
         "help_verbose": "Debug output",
         "error_prefix": "ERROR: {msg}",
         "lock_failed": "Could not acquire lock {path}: {exc} - is another sync run active?",
@@ -105,9 +114,12 @@ MESSAGES = {
         "fk_regression": "foreign_key_check: {before} violations before the rewrite, {after} after. Aborting.",
         "source_db_not_found": "Source database not found: {path}",
         "target_db_not_found": "Target database not found: {target}. It is required to read the correct target paths (directories).",
+        "local_db_not_found": "Local database not found: {path}. It is required as the source in reverse mode.",
+        "central_db_not_found": "Central database not found: {path}. It is the target in reverse mode (--source-db).",
         "mixxx_running": "Mixxx is still running (PID {pids}). Mixxx overwrites the database on exit - please quit Mixxx first, or set --no-check-mixxx-running.",
         "mixxx_check_ok": "Mixxx is not running - check passed.",
         "schema_versions": "Schema version: source (B) = {src}, target (A) = {dst}",
+        "schema_versions_reverse": "Schema version: local DB = {src}, central DB = {dst}",
         "source_dirs": "Source directories (B): {dirs}",
         "target_dirs": "Target directories (A): {dirs}",
         "mapping_line": "Mapping: {old}  ->  {new}",
@@ -122,8 +134,13 @@ MESSAGES = {
         "backup_deleted": "Old backup deleted: {name}",
         "backup_created": "Backup created: {path}",
         "deployed": "New database deployed: {target}",
+        "reverse_mode": "Reverse mode: copying local database {src} over central database {dst}.",
+        "reverse_dry_run": "Dry-Run (reverse): {src} ({src_bytes} bytes, {tracks} track_locations) would replace {dst} ({dst_bytes} bytes).",
+        "reverse_deployed": "Central database updated (reverse sync): {target}",
         "label_source_db": "source DB (B)",
         "label_target_db": "target DB (A)",
+        "label_local_db": "local DB (this machine)",
+        "label_central_db": "central DB (sync folder)",
         "sidecar_removed": "Removed sidecar file: {name}",
         "debug_prefix": "DEBUG: {msg}",
     },
@@ -145,6 +162,8 @@ MESSAGES = {
         "help_check_files_exist": "Nach dem Umbau prüfen, ob alle track_locations-Dateien auf diesem Rechner existieren (Default: an)",
         "help_no_check_files_exist": "Nicht prüfen, ob die Track-Dateien existieren",
         "help_allow_missing_files": "Bei fehlenden Track-Dateien nur warnen (nicht abbrechen)",
+        "help_reverse": "Reverse-Modus: die lokale Datenbank (settings_dir) wird mit Backup über die zentrale Datenbank (--source-db) kopiert. Die Pfade werden beim nächsten Vorwärts-Sync auf dem empfangenden Rechner wieder angepasst",
+        "help_no_reverse": "Reverse-Modus aus der Config zurücksetzen",
         "help_verbose": "Debug-Ausgaben",
         "error_prefix": "FEHLER: {msg}",
         "lock_failed": "Sperre {path} nicht möglich: {exc} - läuft bereits ein anderer Sync?",
@@ -170,9 +189,12 @@ MESSAGES = {
         "fk_regression": "foreign_key_check: vor dem Umbau {before} Verstöße, danach {after}. Abbruch.",
         "source_db_not_found": "Quell-Datenbank nicht gefunden: {path}",
         "target_db_not_found": "Ziel-Datenbank nicht gefunden: {target}. Sie wird benötigt, um die korrekten Ziel-Pfade (directories) zu lesen.",
+        "local_db_not_found": "Lokale Datenbank nicht gefunden: {path}. Sie wird im Reverse-Modus als Quelle benötigt.",
+        "central_db_not_found": "Zentrale Datenbank nicht gefunden: {path}. Sie ist im Reverse-Modus das Ziel (--source-db).",
         "mixxx_running": "Mixxx läuft noch (PID {pids}). Mixxx überschreibt die Datenbank beim Beenden - bitte Mixxx zuerst beenden, oder --no-check-mixxx-running setzen.",
         "mixxx_check_ok": "Mixxx läuft nicht - Prüfung bestanden.",
         "schema_versions": "Schema-Version: Quelle (B) = {src}, Ziel (A) = {dst}",
+        "schema_versions_reverse": "Schema-Version: lokale DB = {src}, zentrale DB = {dst}",
         "source_dirs": "Quell-Directories (B): {dirs}",
         "target_dirs": "Ziel-Directories (A): {dirs}",
         "mapping_line": "Mapping: {old}  ->  {new}",
@@ -187,8 +209,13 @@ MESSAGES = {
         "backup_deleted": "Altes Backup gelöscht: {name}",
         "backup_created": "Backup angelegt: {path}",
         "deployed": "Neue Datenbank eingespielt: {target}",
+        "reverse_mode": "Reverse-Modus: lokale Datenbank {src} wird über die zentrale Datenbank {dst} kopiert.",
+        "reverse_dry_run": "Dry-Run (Reverse): {src} ({src_bytes} Bytes, {tracks} track_locations) würde {dst} ({dst_bytes} Bytes) ersetzen.",
+        "reverse_deployed": "Zentrale Datenbank aktualisiert (Reverse-Sync): {target}",
         "label_source_db": "Quell-DB (B)",
         "label_target_db": "Ziel-DB (A)",
+        "label_local_db": "lokale DB (dieser Rechner)",
+        "label_central_db": "zentrale DB (Sync-Ordner)",
         "sidecar_removed": "Sidecar-Datei entfernt: {name}",
         "debug_prefix": "DEBUG: {msg}",
     },
@@ -210,6 +237,8 @@ MESSAGES = {
         "help_check_files_exist": "Après la réécriture, vérifier que tous les fichiers track_locations existent sur cette machine (défaut : oui)",
         "help_no_check_files_exist": "Ne pas vérifier si les fichiers de morceaux existent",
         "help_allow_missing_files": "En cas de fichiers de morceaux manquants, simplement avertir (ne pas interrompre)",
+        "help_reverse": "Mode reverse : la base locale (settings_dir) est copiée (avec sauvegarde) par-dessus la base centrale (--source-db). Les chemins seront corrigés au prochain sync forward sur la machine réceptrice",
+        "help_no_reverse": "Réinitialiser le mode reverse depuis la config",
         "help_verbose": "Sorties de debug",
         "error_prefix": "ERREUR : {msg}",
         "lock_failed": "Impossible d'obtenir le verrou {path} : {exc} - une autre synchronisation est-elle active ?",
@@ -235,9 +264,12 @@ MESSAGES = {
         "fk_regression": "foreign_key_check : {before} violations avant la réécriture, {after} après. Abandon.",
         "source_db_not_found": "Base de données source introuvable : {path}",
         "target_db_not_found": "Base de données cible introuvable : {target}. Elle est nécessaire pour lire les bons chemins cibles (directories).",
+        "local_db_not_found": "Base locale introuvable : {path}. Elle est requise comme source en mode reverse.",
+        "central_db_not_found": "Base centrale introuvable : {path}. C'est la cible en mode reverse (--source-db).",
         "mixxx_running": "Mixxx est encore en cours d'exécution (PID {pids}). Mixxx écrase la base de données en quittant - veuillez d'abord quitter Mixxx, ou définir --no-check-mixxx-running.",
         "mixxx_check_ok": "Mixxx n'est pas en cours d'exécution - vérification réussie.",
         "schema_versions": "Version de schéma : source (B) = {src}, cible (A) = {dst}",
+        "schema_versions_reverse": "Version de schéma : BD locale = {src}, BD centrale = {dst}",
         "source_dirs": "Répertoires source (B) : {dirs}",
         "target_dirs": "Répertoires cible (A) : {dirs}",
         "mapping_line": "Mapping : {old}  ->  {new}",
@@ -252,8 +284,13 @@ MESSAGES = {
         "backup_deleted": "Ancienne sauvegarde supprimée : {name}",
         "backup_created": "Sauvegarde créée : {path}",
         "deployed": "Nouvelle base de données déployée : {target}",
+        "reverse_mode": "Mode reverse : copie de la base locale {src} par-dessus la base centrale {dst}.",
+        "reverse_dry_run": "Dry-Run (reverse) : {src} ({src_bytes} octets, {tracks} track_locations) remplacerait {dst} ({dst_bytes} octets).",
+        "reverse_deployed": "Base centrale mise à jour (sync reverse) : {target}",
         "label_source_db": "BD source (B)",
         "label_target_db": "BD cible (A)",
+        "label_local_db": "BD locale (cette machine)",
+        "label_central_db": "BD centrale (dossier de synchro)",
         "sidecar_removed": "Fichier sidecar supprimé : {name}",
         "debug_prefix": "DEBUG : {msg}",
     },
@@ -396,6 +433,10 @@ def parse_args(argv):
                    help=t("help_no_check_files_exist"))
     p.add_argument("--allow-missing-files", action="store_true", default=None,
                    help=t("help_allow_missing_files"))
+    p.add_argument("--reverse", dest="reverse", action="store_true", default=None,
+                   help=t("help_reverse"))
+    p.add_argument("--no-reverse", dest="reverse", action="store_false", default=None,
+                   help=t("help_no_reverse"))
     p.add_argument("-v", "--verbose", action="store_true", help=t("help_verbose"))
     return p.parse_args(argv)
 
@@ -411,8 +452,8 @@ def merge_config(args):
     cfg.update({k: v for k, v in file_cfg.items() if k in cfg})
     # CLI overrides config; None means "not set"
     for key in ("settings_dir", "db_filename", "source_db", "keep_backups", "dry_run",
-                "expected_schema_version", "allow_schema_mismatch", "check_mixxx_running",
-                "check_files_exist", "allow_missing_files"):
+                "reverse", "expected_schema_version", "allow_schema_mismatch",
+                "check_mixxx_running", "check_files_exist", "allow_missing_files"):
         val = getattr(args, key)
         if val is not None:
             cfg[key] = val
@@ -465,10 +506,13 @@ def read_schema_version(conn, label):
         raise SyncError(t("schema_version_not_numeric", label=label, version=version), EXIT_DB)
 
 
-def check_schema_version(src_conn, dst_conn, expected, allow_mismatch):
-    v_src = read_schema_version(src_conn, t("label_source_db"))
-    v_dst = read_schema_version(dst_conn, t("label_target_db"))
-    log(t("schema_versions", src=v_src, dst=v_dst))
+def check_schema_version(src_conn, dst_conn, expected, allow_mismatch,
+                         label_src=None, label_dst=None, reverse=False):
+    label_src = label_src or t("label_source_db")
+    label_dst = label_dst or t("label_target_db")
+    v_src = read_schema_version(src_conn, label_src)
+    v_dst = read_schema_version(dst_conn, label_dst)
+    log(t("schema_versions_reverse" if reverse else "schema_versions", src=v_src, dst=v_dst))
     if expected is not None and (v_src != int(expected) or v_dst != int(expected)):
         raise SyncError(
             t("schema_expected_mismatch", expected=expected, src=v_src, dst=v_dst),
@@ -775,6 +819,48 @@ def count_missing_after_mapping(conn, mapping):
     return total, missing
 
 
+def run_reverse(cfg, src, source, target):
+    """Reverse sync: copy the local DB over the central DB (with backup).
+
+    No path rewrite and no file-existence check: the central file is only a
+    transport file between machines; its paths are adjusted by the next
+    forward sync on the receiving machine.
+    """
+    log(t("reverse_mode", src=source, dst=target))
+    n_tracks = 0
+    if table_exists(src, "track_locations"):
+        n_tracks = src.execute("SELECT COUNT(*) FROM track_locations").fetchone()[0]
+    src_bytes = source.stat().st_size
+    dst_bytes = target.stat().st_size
+    if cfg["dry_run"]:
+        log(t("reverse_dry_run", src=source, dst=target, src_bytes=src_bytes,
+            dst_bytes=dst_bytes, tracks=n_tracks))
+        log(t("dry_run_nothing"))
+        return EXIT_OK
+
+    # Working copy next to the target, so os.replace stays on one filesystem
+    work_path = target.parent / f".{target.name}.work.{os.getpid()}"
+    if work_path.exists():
+        work_path.unlink()
+    work = sqlite3.connect(work_path)
+    try:
+        src.backup(work)  # consistent copy, folds in any -wal content
+        work.commit()
+        check = work.execute("PRAGMA integrity_check").fetchone()[0]
+        if check != "ok":
+            raise SyncError(t("integrity_failed", check=check), EXIT_DB)
+    finally:
+        work.close()
+
+    backup_dir = target.parent / "backups"
+    backup = make_backup(target, backup_dir, int(cfg["keep_backups"]))
+    log(t("backup_created", path=backup))
+
+    deploy(work_path, target)
+    log(t("reverse_deployed", target=target))
+    return EXIT_OK
+
+
 def main(argv=None):
     global VERBOSE, LANG
     # Pre-parse --lang so that even --help output is localized
@@ -796,32 +882,53 @@ def main(argv=None):
 
     settings_dir = cfg["settings_dir"]
     db_filename = cfg["db_filename"]
-    target = settings_dir / db_filename
-    source = cfg["source_db"]
+    local_db = settings_dir / db_filename
+    remote_db = cfg["source_db"]
+    reverse = bool(cfg["reverse"])
+    if reverse:
+        source, target = local_db, remote_db
+    else:
+        source, target = remote_db, local_db
 
     try:
         if not source.exists():
-            raise SyncError(t("source_db_not_found", path=source), EXIT_CONFIG)
+            msg = (t("local_db_not_found", path=source) if reverse
+                   else t("source_db_not_found", path=source))
+            raise SyncError(msg, EXIT_CONFIG)
         settings_dir.mkdir(parents=True, exist_ok=True)
         if not target.exists():
-            raise SyncError(t("target_db_not_found", target=target), EXIT_CONFIG)
+            msg = (t("central_db_not_found", path=target) if reverse
+                   else t("target_db_not_found", target=target))
+            raise SyncError(msg, EXIT_CONFIG)
 
-        # Lock against parallel runs
-        lock_path = settings_dir / ".mixxx-migrator.lock"
-        lock_fh = open(lock_path, "a+")
+        # Lock against parallel runs: always the settings dir; in reverse
+        # mode additionally next to the central database file
+        lock_paths = [settings_dir / ".mixxx-migrator.lock"]
+        if reverse:
+            lock_paths.append(Path(str(target) + ".mixxx-migrator.lock"))
+        lock_fhs = []
         try:
-            acquire_lock(lock_fh, lock_path)
+            for lock_path in lock_paths:
+                fh = open(lock_path, "a+")
+                acquire_lock(fh, lock_path)
+                lock_fhs.append(fh)
             return run(cfg, source, target)
         finally:
-            lock_fh.close()
+            for fh in lock_fhs:
+                fh.close()
     except SyncError as exc:
         print(t("error_prefix", msg=exc), file=sys.stderr)
         return exc.code
 
 
 def run(cfg, source, target):
+    reverse = bool(cfg["reverse"])
     settings_dir = cfg["settings_dir"]
     db_filename = cfg["db_filename"]
+    if reverse:
+        label_src, label_dst = t("label_local_db"), t("label_central_db")
+    else:
+        label_src, label_dst = t("label_source_db"), t("label_target_db")
 
     if cfg["check_mixxx_running"]:
         check_mixxx_not_running()
@@ -830,10 +937,13 @@ def run(cfg, source, target):
     src = connect_ro(source)
     dst = connect_ro(target)
     try:
-        check_schema_version(src, dst, cfg["expected_schema_version"], cfg["allow_schema_mismatch"])
+        check_schema_version(src, dst, cfg["expected_schema_version"],
+                             cfg["allow_schema_mismatch"], label_src, label_dst, reverse)
+        if reverse:
+            return run_reverse(cfg, src, source, target)
 
-        src_dirs = get_directories(src, t("label_source_db"))
-        dst_dirs = get_directories(dst, t("label_target_db"))
+        src_dirs = get_directories(src, label_src)
+        dst_dirs = get_directories(dst, label_dst)
         log(t("source_dirs", dirs=src_dirs))
         log(t("target_dirs", dirs=dst_dirs))
 

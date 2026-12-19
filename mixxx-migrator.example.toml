@@ -24,6 +24,14 @@ keep_backups = 5
 # Only show, write nothing.
 dry_run = false
 
+# Reverse mode: copy the LOCAL database (settings_dir) over the central database
+# (source_db, e.g. in a Dropbox/Syncthing folder), with a backup in backups/
+# next to the central file. Use this after a session to push changes back;
+# paths are not rewritten here - they are adjusted again at the next forward
+# sync on the next machine. The central file is only a transport file, never
+# open it directly with Mixxx.
+# reverse = false
+
 # If set: both databases must match exactly this mixxx.schema.version,
 # otherwise abort.
 # expected_schema_version = 40

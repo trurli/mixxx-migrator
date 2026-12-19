@@ -456,7 +456,7 @@ def test_dry_run_reports_missing_files(dst_env, src_db, tmp_path):
 def test_version():
     r = run_tool("--version", skip_mixxx_check=False)
     assert r.returncode == 0
-    assert "mixxx-migrator 1.0.1" in r.stdout
+    assert "mixxx-migrator 1.1.0" in r.stdout
 
 
 def test_help_localized():
@@ -526,3 +526,175 @@ def test_backslash_paths_windows_style(dst_env, src_db):
     assert len(rows) == 121
     for location, filename, directory in rows:
         assert location == directory + "\\" + filename
+
+
+# ---------------------------------------------------------------------------
+# Reverse-Sync (--reverse): lokale DB wird auf die zentrale DB im Sync-Ordner
+# kopiert (mit Backup neben der zentralen Datei)
+# ---------------------------------------------------------------------------
+
+
+def dump_db(db):
+    """Vollständiger SQL-Dump zum Inhaltsvergleich zweier DBs."""
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        return "\n".join(conn.iterdump())
+    finally:
+        conn.close()
+
+
+@pytest.fixture
+def central_db(tmp_path):
+    """Zentrale DB im 'Sync-Ordner' (Kopie des Example)."""
+    p = tmp_path / "sync" / "mixxxdb.sqlite"
+    p.parent.mkdir()
+    shutil.copy2(EXAMPLE, p)
+    return p
+
+
+@pytest.fixture
+def local_env(tmp_path):
+    """Maschine A: Settings-Ordner mit lokaler DB (Kopie des Example)."""
+    settings = tmp_path / "settingsA"
+    settings.mkdir()
+    local = settings / "mixxxdb.sqlite"
+    shutil.copy2(EXAMPLE, local)
+    return settings, local
+
+
+def test_reverse_copies_local_over_central(local_env, central_db):
+    settings, local = local_env
+    before_local = local.read_bytes()
+    r = run_tool("--reverse", "--source-db", central_db, "--settings-dir", settings)
+    assert r.returncode == 0, r.stderr
+    assert "Reverse mode" in r.stdout
+    # zentrale DB ist inhaltlich jetzt die lokale DB (inkl. der lokalen Pfade)
+    assert dump_db(central_db) == dump_db(local)
+    assert query(central_db, "SELECT directory FROM directories") == [(SRC_DIR_B,)]
+    assert query(central_db, "PRAGMA integrity_check") == [("ok",)]
+    # lokale DB unverändert
+    assert local.read_bytes() == before_local
+    # Backup liegt neben der zentralen Datei
+    backups = list((central_db.parent / "backups").glob("mixxxdb.sqlite.*.bak"))
+    assert len(backups) == 1
+    # Lock-Datei neben der zentralen Datei, keine Arbeitskopie liegen geblieben
+    assert Path(str(central_db) + ".mixxx-migrator.lock").exists()
+    assert not list(central_db.parent.glob(".*.work.*"))
+
+
+def test_reverse_dry_run_writes_nothing(local_env, central_db):
+    settings, _ = local_env
+    before = central_db.read_bytes()
+    r = run_tool("--reverse", "--dry-run", "--source-db", central_db, "--settings-dir", settings)
+    assert r.returncode == 0, r.stderr
+    assert "Dry-Run" in r.stdout
+    assert central_db.read_bytes() == before
+    assert not (central_db.parent / "backups").exists()
+
+
+def test_reverse_schema_mismatch_aborts(local_env, central_db):
+    settings, _ = local_env
+    conn = sqlite3.connect(central_db)
+    conn.execute("UPDATE settings SET value = '39' WHERE name = 'mixxx.schema.version'")
+    conn.commit()
+    conn.close()
+    before = central_db.read_bytes()
+    r = run_tool("--reverse", "--source-db", central_db, "--settings-dir", settings)
+    assert r.returncode == 5
+    assert "Schema mismatch" in r.stderr
+    assert central_db.read_bytes() == before
+    assert not (central_db.parent / "backups").exists()
+
+
+def test_reverse_missing_central_db(local_env, tmp_path):
+    settings, _ = local_env
+    r = run_tool("--reverse", "--source-db", tmp_path / "sync" / "nix.sqlite",
+                 "--settings-dir", settings)
+    assert r.returncode == 2
+    assert "Central database not found" in r.stderr
+
+
+def test_reverse_missing_local_db(central_db, tmp_path):
+    settings = tmp_path / "leer"
+    settings.mkdir()
+    r = run_tool("--reverse", "--source-db", central_db, "--settings-dir", settings)
+    assert r.returncode == 2
+    assert "Local database not found" in r.stderr
+
+
+def test_reverse_skips_file_check(local_env, central_db):
+    """Im Reverse-Modus wird keine Datei-Existenz geprüft (zentrale Pfade
+    existieren auf diesem Rechner nicht) - auch nicht mit --check-files-exist."""
+    settings, _ = local_env
+    r = run_tool("--reverse", "--source-db", central_db, "--settings-dir", settings,
+                 file_check=True)
+    assert r.returncode == 0, r.stderr
+
+
+def test_reverse_idempotent(local_env, central_db):
+    settings, local = local_env
+    for _ in range(2):
+        r = run_tool("--reverse", "--source-db", central_db, "--settings-dir", settings)
+        assert r.returncode == 0, r.stderr
+    assert dump_db(central_db) == dump_db(local)
+    assert len(list((central_db.parent / "backups").glob("*.bak"))) == 2
+
+
+def test_reverse_backup_rotation(local_env, central_db):
+    settings, _ = local_env
+    for _ in range(3):
+        r = run_tool("--reverse", "--source-db", central_db, "--settings-dir", settings,
+                     "--keep-backups", "2")
+        assert r.returncode == 0, r.stderr
+    assert len(list((central_db.parent / "backups").glob("*.bak"))) == 2
+
+
+def test_reverse_then_forward_on_next_machine(local_env, central_db, dst_env):
+    """Workflow: A rückwärts auf die zentrale DB; B vorwärts von der zentralen DB."""
+    settings_a, _ = local_env
+    r = run_tool("--reverse", "--source-db", central_db, "--settings-dir", settings_a)
+    assert r.returncode == 0, r.stderr
+    # zentrale DB enthält jetzt die Pfade von A
+    assert query(central_db, "SELECT directory FROM directories") == [(SRC_DIR_B,)]
+    # Maschine B: normaler Vorwärts-Sync von der zentralen DB (Auto-Mapping 1:1)
+    settings_b, dst_b = dst_env
+    r = run_tool("--source-db", central_db, "--settings-dir", settings_b)
+    assert r.returncode == 0, r.stderr
+    assert query(dst_b, "SELECT directory FROM directories") == [(DST_DIR_A,)]
+    rows = query(dst_b, "SELECT location, directory FROM track_locations")
+    assert len(rows) == 121
+    for location, directory in rows:
+        assert directory == DST_DIR_A
+        assert location == f"{DST_DIR_A}/{Path(location).name}"
+
+
+def test_reverse_via_config(local_env, central_db, tmp_path):
+    settings, local = local_env
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(f'settings_dir = "{settings}"\nsource_db = "{central_db}"\nreverse = true\n')
+    r = run_tool("--config", cfg)
+    assert r.returncode == 0, r.stderr
+    assert dump_db(central_db) == dump_db(local)
+
+
+def test_no_reverse_overrides_config(dst_env, central_db, tmp_path):
+    """reverse = true in der Config, aber --no-reverse auf der CLI -> Vorwärts-Sync."""
+    settings, dst = dst_env
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(f'settings_dir = "{settings}"\nsource_db = "{central_db}"\nreverse = true\n')
+    r = run_tool("--config", cfg, "--no-reverse")
+    assert r.returncode == 0, r.stderr
+    assert query(dst, "SELECT directory FROM directories") == [(DST_DIR_A,)]
+    # zentrale DB wurde nur gelesen, nicht überschrieben
+    assert query(central_db, "SELECT directory FROM directories") == [(SRC_DIR_B,)]
+
+
+def test_reverse_mixxx_running_aborts(local_env, central_db, fake_mixxx):
+    settings, _ = local_env
+    before = central_db.read_bytes()
+    r = run_tool("--reverse", "--source-db", central_db, "--settings-dir", settings,
+                 skip_mixxx_check=False)  # Prüfung default an
+    assert r.returncode == 6
+    assert "Mixxx is still running" in r.stderr
+    assert central_db.read_bytes() == before
+    assert not (central_db.parent / "backups").exists()

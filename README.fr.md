@@ -6,7 +6,10 @@ Synchronise la base de données Mixxx (`mixxxdb.sqlite`) de la machine B vers la
 machine A. L'outil s'exécute sur **A**, prend un fichier de base de données de
 **B** déjà synchronisé (p. ex. via Syncthing), réécrit les chemins dans les tables
 `directories` et `track_locations` avec les chemins corrects sur A, et copie le
-résultat dans le dossier des réglages de A.
+résultat dans le dossier des réglages de A. Avec `--reverse`, la direction est
+inversée : la base locale est copiée sur un fichier de base central dans un
+dossier synchronisé (p. ex. Dropbox/Syncthing), afin de renvoyer les modifications
+après une session (voir ci-dessous).
 
 Bibliothèque standard uniquement (Python >= 3.11, `tomllib`). Fonctionne sur
 **Linux, macOS et Windows** (verrou via `fcntl`/`msvcrt`, vérification de processus
@@ -81,6 +84,37 @@ vérification).
 La synchronisation des fichiers de la musique et de la BD de B vers A (p. ex.
 Syncthing) ne fait **pas** partie de cet outil.
 
+## Sync reverse : base centrale dans un dossier synchronisé
+
+Si le fichier de la base de données se trouve dans un dossier synchronisé entre
+machines (Dropbox, Syncthing, ...), vous pouvez renvoyer vos modifications
+locales après une session :
+
+```bash
+python3 mixxx-migrator.py --reverse --source-db /chemin/vers/syncthing/mixxxdb.sqlite
+```
+
+`--reverse` inverse la source et la cible de la copie : la base locale
+(`<settings_dir>/<db_filename>`) est copiée par-dessus le fichier central. Une
+sauvegarde est écrite dans `backups/` à côté du fichier central et seules les
+`keep_backups` dernières sont conservées. Aucun chemin n'est réécrit et aucune
+vérification d'existence de fichiers n'est effectuée — le fichier central n'est
+qu'un fichier de transport entre machines. Sur la machine suivante, un sync
+forward normal réajuste les chemins pour cette machine :
+
+```
+machine A : sync forward -> session Mixxx -> --reverse
+machine B : sync forward -> session Mixxx -> --reverse
+...
+```
+
+Remarque : après un sync reverse, le fichier central contient les chemins de la
+machine qui a synchronisé en dernier. Un sync forward sur une autre machine doit
+donc pouvoir mapper ces chemins : avec exactement un répertoire de chaque côté,
+le mapping automatique 1:1 s'applique, sinon ajoutez sur la machine réceptrice une
+entrée `path_map` pour les chemins source. N'ouvrez jamais le fichier central
+directement avec Mixxx.
+
 ## Configuration
 
 Toutes les options peuvent être définies dans un fichier TOML et écrasées via la
@@ -111,6 +145,7 @@ Voir `mixxx-migrator.example.toml` pour toutes les options :
 | `source_db` | – (obligatoire) | base de données de la machine B |
 | `keep_backups` | `5` | nombre de sauvegardes à conserver |
 | `dry_run` | `false` | afficher uniquement, ne rien écrire |
+| `reverse` | `false` | copier la BD locale (avec sauvegarde) par-dessus le fichier central `--source-db` (les chemins sont réajustés au prochain sync forward) |
 | `expected_schema_version` | – | version de schéma requise des deux BD |
 | `allow_schema_mismatch` | `false` | continuer malgré un écart de schéma |
 | `check_mixxx_running` | `true` | interrompre si un processus `mixxx` est en cours |

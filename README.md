@@ -6,7 +6,9 @@ Synchronizes the Mixxx database (`mixxxdb.sqlite`) from machine B onto machine A
 The tool runs on **A**, takes a database file from **B** that has already been
 synced (e.g. via Syncthing), rewrites the paths in the tables `directories` and
 `track_locations` to the correct paths on A, and copies the result into the
-settings folder of A.
+settings folder of A. With `--reverse` the direction is swapped: the local
+database is copied onto a central database file in a synced folder (e.g.
+Dropbox/Syncthing), so changes can be pushed back after a session (see below).
 
 Standard library only (Python >= 3.11, `tomllib`). Runs on **Linux, macOS and
 Windows** (lock via `fcntl`/`msvcrt`, process check via `/proc` / `pgrep` /
@@ -74,6 +76,35 @@ process named `mixxx` is running and aborts with exit code 6
 The file sync of the music and the DB from B to A (e.g. Syncthing) is **not**
 part of this tool.
 
+## Reverse sync: central database in a synced folder
+
+If the database file itself lives in a folder that is synced between machines
+(Dropbox, Syncthing, ...), you can push your local changes back after a session:
+
+```bash
+python3 mixxx-migrator.py --reverse --source-db /path/to/synced/mixxxdb.sqlite
+```
+
+`--reverse` swaps source and target of the copy: the local database
+(`<settings_dir>/<db_filename>`) is copied over the central file. A backup is
+written to `backups/` next to the central file and only the last
+`keep_backups` are kept. No paths are rewritten and no file-existence check
+is performed — the central file is only a transport file between machines.
+On the next machine a normal forward sync adjusts the paths again for that
+machine:
+
+```
+machine A: forward sync -> Mixxx session -> --reverse
+machine B: forward sync -> Mixxx session -> --reverse
+...
+```
+
+Note: after a reverse sync the central file contains the paths of the machine
+that synced last. A forward sync on another machine must therefore be able to
+map those paths: with one directory on each side the automatic 1:1 mapping
+applies; otherwise add a `path_map` entry for the source paths on the
+receiving machine. Never open the central file directly with Mixxx.
+
 ## Configuration
 
 All options can be set in a TOML file and overridden via CLI:
@@ -102,6 +133,7 @@ See `mixxx-migrator.example.toml` for all options:
 | `source_db` | – (required) | database from machine B |
 | `keep_backups` | `5` | number of backups to keep |
 | `dry_run` | `false` | only show, write nothing |
+| `reverse` | `false` | copy the local DB over the central `--source-db` file, backup next to it (paths are adjusted at the next forward sync) |
 | `expected_schema_version` | – | required schema version of both DBs |
 | `allow_schema_mismatch` | `false` | continue despite schema mismatch |
 | `check_mixxx_running` | `true` | abort if a `mixxx` process is running |
