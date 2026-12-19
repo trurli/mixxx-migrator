@@ -1,6 +1,6 @@
 # mixxx-migrator
 
-[English: README.md](README.md)
+[English: README.md](README.md) · [Français: README.fr.md](README.fr.md)
 
 Synchronisiert die Mixxx-Datenbank (`mixxxdb.sqlite`) von Rechner B auf Rechner A.
 Das Tool läuft auf **A**, nimmt eine bereits von **B** synchronisierte
