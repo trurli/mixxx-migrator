@@ -1,0 +1,52 @@
+# Example configuration for mixxx-migrator.
+# Copyright (C) 2026 Jakob Steltner — licensed under GPLv3, see LICENSE.
+# Copy this file to one of the search paths and adjust the values:
+#   1. ./mixxx-migrator.toml (current working directory)
+#   2. ~/.config/mixxx-migrator/mixxx-migrator.toml (Windows: %APPDATA%\mixxx-migrator\)
+# or pass the config file explicitly with --config.
+
+# Language of messages: "en", "de", "fr" or "auto"
+# (auto = from LANG/LC_* environment variable, otherwise en).
+# language = "auto"
+
+# Mixxx settings folder on THIS machine (A). Default: ~/.mixxx
+settings_dir = "~/.mixxx"
+
+# File name of the database in the settings folder.
+db_filename = "mixxxdb.sqlite"
+
+# Database from machine B, e.g. from the Syncthing folder (required).
+source_db = "/path/to/syncthing/mixxxdb.sqlite"
+
+# Number of backups kept in the settings folder under backups/.
+keep_backups = 5
+
+# Only show, write nothing.
+dry_run = false
+
+# If set: both databases must match exactly this mixxx.schema.version,
+# otherwise abort.
+# expected_schema_version = 40
+
+# Continue despite different schema versions between source and target
+# (not recommended).
+# allow_schema_mismatch = false
+
+# Before running, check whether a mixxx process is running and abort (default: true).
+# Mixxx overwrites the database on exit.
+# check_mixxx_running = true
+
+# After the path rewrite, check that all track_locations files exist locally
+# (default: true; aborts with exit code 7 if not). The music must already be
+# synced at this point (e.g. via Syncthing).
+# check_files_exist = true
+
+# Only warn instead of aborting when track files are missing (default: false).
+# allow_missing_files = false
+
+# Explicit path mapping source (B) -> target (A). Required when both sides
+# have multiple directories and the automatic mapping is not unique.
+# Longest prefix wins.
+# [path_map]
+# "/example/music" = "/home/user/Music/Tracks"
+# "/other/library" = "/mnt/music/library"

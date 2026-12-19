@@ -1,0 +1,892 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Jakob Steltner
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""mixxx-migrator: Sync a Mixxx database from machine B to machine A.
+
+Runs on A, takes a database file from B (e.g. synced via Syncthing), rewrites
+the paths in `directories` and `track_locations` to the correct paths on A
+(read from the current target database in the settings folder) and copies the
+result into the settings folder of A. A backup is made before overwriting;
+the last N backups are kept.
+
+Standard library only. Mixxx must not be running while this tool runs.
+
+Localized in English, German and French: --lang en|de|fr, config key `language`,
+or the LANG/LC_MESSAGES/LC_ALL environment variable (default).
+"""
+
+import argparse
+import os
+import shutil
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+VERSION = "1.0.0"
+
+EXIT_OK = 0
+EXIT_CONFIG = 2      # config/path errors, missing files
+EXIT_MAPPING = 3     # path mapping not unique
+EXIT_DB = 4          # database errors (schema missing, integrity_check, ...)
+EXIT_SCHEMA = 5      # schema version mismatch
+EXIT_MIXXX_RUNNING = 6  # a mixxx process is still running
+EXIT_FILES_MISSING = 7  # track files do not exist on this machine
+
+DEFAULTS = {
+    "language": "auto",  # "auto" = from LANG/LC_* env, or "en"/"de"/"fr"
+    "settings_dir": None,  # None = platform-specific default, see default_settings_dir()
+    "db_filename": "mixxxdb.sqlite",
+    "source_db": None,
+    "keep_backups": 5,
+    "path_map": {},
+    "dry_run": False,
+    "expected_schema_version": None,
+    "allow_schema_mismatch": False,
+    "check_mixxx_running": True,
+    "check_files_exist": True,
+    "allow_missing_files": False,
+}
+
+MESSAGES = {
+    "en": {
+        "description": "Sync a Mixxx database from machine B path-corrected onto machine A.",
+        "help_config": "TOML config file (default: search ./mixxx-migrator.toml, then the user config dir)",
+        "help_lang": "Language for messages: en, de or fr (default: from LANG/LC_* env, else en)",
+        "help_settings_dir": "Mixxx settings folder on this machine (default: ~/.mixxx on Linux, ~/Library/Application Support/Mixxx on macOS, %%APPDATA%%\\Mixxx on Windows)",
+        "help_db_filename": "Database file name in the settings folder (default: mixxxdb.sqlite)",
+        "help_source_db": "Path to the database from machine B (required unless set in config)",
+        "help_keep_backups": "Number of backups to keep (default: 5)",
+        "help_dry_run": "Only show mapping and statistics, write nothing",
+        "help_no_dry_run": "Reset dry-run from the config",
+        "help_path_map": "Explicit prefix mapping ALT=NEW, repeatable. Overrides path_map from config.",
+        "help_expected_schema_version": "If set: both DBs must match exactly this mixxx.schema.version",
+        "help_allow_schema_mismatch": "Continue despite different schema versions of source and target",
+        "help_check_mixxx_running": "Check whether a mixxx process is running (default: on)",
+        "help_no_check_mixxx_running": "Do not check for a running mixxx process (Mixxx must not be running!)",
+        "help_check_files_exist": "After the rewrite, check that all track_locations files exist on this machine (default: on)",
+        "help_no_check_files_exist": "Do not check whether the track files exist",
+        "help_allow_missing_files": "Only warn (do not abort) when track files are missing",
+        "help_verbose": "Debug output",
+        "error_prefix": "ERROR: {msg}",
+        "lock_failed": "Could not acquire lock {path}: {exc} - is another sync run active?",
+        "path_separator_debug": "Detected path separator in target DB: {sep!r}",
+        "config_not_found": "Config file not found: {path}",
+        "config_loaded": "Config file: {path}",
+        "path_map_syntax": "--path-map expects ALT=NEW, got: {item!r}",
+        "no_source_db": "No source database given (--source-db or source_db in the config)",
+        "keep_backups_range": "keep_backups must be >= 1, got {value}",
+        "file_not_found": "File not found: {path}",
+        "db_open_failed": "Cannot open database ({path}): {exc}",
+        "settings_read_failed": "Cannot read settings table: {exc}",
+        "schema_version_missing": "{label}: entry 'mixxx.schema.version' is missing in settings",
+        "schema_version_not_numeric": "{label}: schema.version is not a number: {version!r}",
+        "schema_expected_mismatch": "Schema version does not match the required {expected} (source = {src}, target = {dst})",
+        "schema_mismatch": "Schema mismatch: source DB (B) has version {src}, target DB (A) has version {dst}. Aborting. Bring Mixxx on both machines to the same version, or set --allow-schema-mismatch.",
+        "directories_read_failed": "{label}: cannot read directories table: {exc}",
+        "no_path_map_match": "No path_map entry matches source directory {src!r}. Please extend path_map.",
+        "mapping_ambiguous": "Mapping not unique: {n_src} source directories {src_dirs} and {n_dst} target directories {dst_dirs}. Please configure an explicit path_map.",
+        "warn_non_integer_ids": "WARNING: {table}.{col} contains {n} non-integer values (possibly path strings) - please check manually.",
+        "integrity_failed": "integrity_check failed after rewrite: {check}",
+        "rewrite_failed": "Error while rewriting paths: {exc}",
+        "fk_regression": "foreign_key_check: {before} violations before the rewrite, {after} after. Aborting.",
+        "source_db_not_found": "Source database not found: {path}",
+        "target_db_not_found": "Target database not found: {target}. It is required to read the correct target paths (directories).",
+        "mixxx_running": "Mixxx is still running (PID {pids}). Mixxx overwrites the database on exit - please quit Mixxx first, or set --no-check-mixxx-running.",
+        "mixxx_check_ok": "Mixxx is not running - check passed.",
+        "schema_versions": "Schema version: source (B) = {src}, target (A) = {dst}",
+        "source_dirs": "Source directories (B): {dirs}",
+        "target_dirs": "Target directories (A): {dirs}",
+        "mapping_line": "Mapping: {old}  ->  {new}",
+        "dry_run_counts": "Dry-Run: {n} track_locations, {n_hashes} LibraryHashes entries under {old} would be moved to {new}.",
+        "dry_run_nothing": "Dry-Run: nothing written, no backup created.",
+        "dry_run_files_missing": "Dry-Run: {missing} of {total} mapped track files do not exist on this machine yet.",
+        "files_checked": "Checked {total} track_locations against the filesystem: all exist.",
+        "files_missing": "{n} of {total} track_locations do not exist on this machine (e.g. {first}). Aborting - finish the file sync first, or set --allow-missing-files.",
+        "files_missing_warn": "WARNING: {n} of {total} track_locations do not exist on this machine (e.g. {first}).",
+        "rewritten": "Rewritten: {n_dirs} directories, {n_tracks} track_locations, {n_hashes} LibraryHashes: {old} -> {new}",
+        "rewritten_other": "  also rewritten: {items}",
+        "backup_deleted": "Old backup deleted: {name}",
+        "backup_created": "Backup created: {path}",
+        "deployed": "New database deployed: {target}",
+    },
+    "de": {
+        "description": "Mixxx-Datenbank von Rechner B pfad-korrigiert auf Rechner A einspielen.",
+        "help_config": "TOML-Config-Datei (Default: suche ./mixxx-migrator.toml, dann das Nutzer-Config-Verzeichnis)",
+        "help_lang": "Sprache für Meldungen: en, de oder fr (Default: aus LANG/LC_*-Env, sonst en)",
+        "help_settings_dir": "Mixxx-Settings-Ordner auf diesem Rechner (Default: ~/.mixxx unter Linux, ~/Library/Application Support/Mixxx unter macOS, %%APPDATA%%\\Mixxx unter Windows)",
+        "help_db_filename": "Dateiname der Datenbank im Settings-Ordner (Default: mixxxdb.sqlite)",
+        "help_source_db": "Pfad zur Datenbank von Rechner B (Pflicht, falls nicht in der Config gesetzt)",
+        "help_keep_backups": "Anzahl der Backups, die aufgehoben werden (Default: 5)",
+        "help_dry_run": "Nur Mapping und Statistiken anzeigen, nichts schreiben",
+        "help_no_dry_run": "Dry-Run aus der Config zurücksetzen",
+        "help_path_map": "Explizites Prefix-Mapping ALT=NEU, wiederholbar. Überschreibt path_map aus der Config.",
+        "help_expected_schema_version": "Wenn gesetzt: beide DBs müssen genau dieser mixxx.schema.version entsprechen",
+        "help_allow_schema_mismatch": "Trotz unterschiedlicher schema.version zwischen Quelle und Ziel fortfahren",
+        "help_check_mixxx_running": "Prüfen, ob ein mixxx-Prozess läuft (Default: an)",
+        "help_no_check_mixxx_running": "Nicht prüfen, ob ein mixxx-Prozess läuft (Mixxx darf nicht laufen!)",
+        "help_check_files_exist": "Nach dem Umbau prüfen, ob alle track_locations-Dateien auf diesem Rechner existieren (Default: an)",
+        "help_no_check_files_exist": "Nicht prüfen, ob die Track-Dateien existieren",
+        "help_allow_missing_files": "Bei fehlenden Track-Dateien nur warnen (nicht abbrechen)",
+        "help_verbose": "Debug-Ausgaben",
+        "error_prefix": "FEHLER: {msg}",
+        "lock_failed": "Sperre {path} nicht möglich: {exc} - läuft bereits ein anderer Sync?",
+        "path_separator_debug": "Erkannter Pfad-Separator in der Ziel-DB: {sep!r}",
+        "config_not_found": "Config-Datei nicht gefunden: {path}",
+        "config_loaded": "Config-Datei: {path}",
+        "path_map_syntax": "--path-map erwartet ALT=NEU, erhalten: {item!r}",
+        "no_source_db": "Keine Quell-Datenbank angegeben (--source-db oder source_db in der Config)",
+        "keep_backups_range": "keep_backups muss >= 1 sein, ist {value}",
+        "file_not_found": "Datei nicht gefunden: {path}",
+        "db_open_failed": "Kann Datenbank nicht öffnen ({path}): {exc}",
+        "settings_read_failed": "Kann settings-Tabelle nicht lesen: {exc}",
+        "schema_version_missing": "{label}: Eintrag 'mixxx.schema.version' fehlt in settings",
+        "schema_version_not_numeric": "{label}: schema.version ist keine Zahl: {version!r}",
+        "schema_expected_mismatch": "Schema-Version entspricht nicht dem Sollwert {expected} (Quelle = {src}, Ziel = {dst})",
+        "schema_mismatch": "Schema-Mismatch: Quell-DB (B) hat Version {src}, Ziel-DB (A) hat Version {dst}. Abbruch. Bitte Mixxx auf beiden Rechnern auf dieselbe Version bringen, oder --allow-schema-mismatch setzen.",
+        "directories_read_failed": "{label}: Kann directories-Tabelle nicht lesen: {exc}",
+        "no_path_map_match": "Kein path_map-Eintrag matcht Quell-Directory {src!r}. Bitte path_map erweitern.",
+        "mapping_ambiguous": "Mapping nicht eindeutig: {n_src} Quell-Directories {src_dirs} und {n_dst} Ziel-Directories {dst_dirs}. Bitte explizites path_map konfigurieren.",
+        "warn_non_integer_ids": "WARNUNG: {table}.{col} enthält {n} Nicht-Integer-Werte (evtl. Pfad-Strings) - bitte manuell prüfen.",
+        "integrity_failed": "integrity_check nach dem Umbau fehlgeschlagen: {check}",
+        "rewrite_failed": "Fehler beim Umschreiben der Pfade: {exc}",
+        "fk_regression": "foreign_key_check: vor dem Umbau {before} Verstöße, danach {after}. Abbruch.",
+        "source_db_not_found": "Quell-Datenbank nicht gefunden: {path}",
+        "target_db_not_found": "Ziel-Datenbank nicht gefunden: {target}. Sie wird benötigt, um die korrekten Ziel-Pfade (directories) zu lesen.",
+        "mixxx_running": "Mixxx läuft noch (PID {pids}). Mixxx überschreibt die Datenbank beim Beenden - bitte Mixxx zuerst beenden, oder --no-check-mixxx-running setzen.",
+        "mixxx_check_ok": "Mixxx läuft nicht - Prüfung bestanden.",
+        "schema_versions": "Schema-Version: Quelle (B) = {src}, Ziel (A) = {dst}",
+        "source_dirs": "Quell-Directories (B): {dirs}",
+        "target_dirs": "Ziel-Directories (A): {dirs}",
+        "mapping_line": "Mapping: {old}  ->  {new}",
+        "dry_run_counts": "Dry-Run: {n} track_locations-, {n_hashes} LibraryHashes-Einträge unter {old} würden nach {new} verschoben.",
+        "dry_run_nothing": "Dry-Run: nichts geschrieben, kein Backup angelegt.",
+        "dry_run_files_missing": "Dry-Run: {missing} von {total} gemappten Track-Dateien existieren auf diesem Rechner noch nicht.",
+        "files_checked": "{total} track_locations gegen das Dateisystem geprüft: alle existieren.",
+        "files_missing": "{n} von {total} track_locations existieren nicht auf diesem Rechner (z. B. {first}). Abbruch - zuerst Datei-Sync abschließen, oder --allow-missing-files setzen.",
+        "files_missing_warn": "WARNUNG: {n} von {total} track_locations existieren nicht auf diesem Rechner (z. B. {first}).",
+        "rewritten": "Umgeschrieben: {n_dirs} directories, {n_tracks} track_locations, {n_hashes} LibraryHashes: {old} -> {new}",
+        "rewritten_other": "  ebenfalls umgeschrieben: {items}",
+        "backup_deleted": "Altes Backup gelöscht: {name}",
+        "backup_created": "Backup angelegt: {path}",
+        "deployed": "Neue Datenbank eingespielt: {target}",
+    },
+    "fr": {
+        "description": "Synchroniser une base de données Mixxx de la machine B, avec correction des chemins, sur la machine A.",
+        "help_config": "Fichier de config TOML (défaut : chercher ./mixxx-migrator.toml, puis le répertoire de config utilisateur)",
+        "help_lang": "Langue des messages : en, de ou fr (défaut : depuis LANG/LC_* env, sinon en)",
+        "help_settings_dir": "Dossier des réglages Mixxx sur cette machine (défaut : ~/.mixxx sous Linux, ~/Library/Application Support/Mixxx sous macOS, %%APPDATA%%\\\\Mixxx sous Windows)",
+        "help_db_filename": "Nom du fichier de la base de données dans le dossier des réglages (défaut : mixxxdb.sqlite)",
+        "help_source_db": "Chemin vers la base de données de la machine B (obligatoire si non défini dans la config)",
+        "help_keep_backups": "Nombre de sauvegardes à conserver (défaut : 5)",
+        "help_dry_run": "Afficher uniquement le mapping et les statistiques, ne rien écrire",
+        "help_no_dry_run": "Réinitialiser le dry-run depuis la config",
+        "help_path_map": "Mapping de préfixe explicite ANCIEN=NOUVEAU, répétable. Écrase path_map de la config.",
+        "help_expected_schema_version": "Si défini : les deux BD doivent correspondre exactement à cette mixxx.schema.version",
+        "help_allow_schema_mismatch": "Continuer malgré des schema.version différentes entre la source et la cible",
+        "help_check_mixxx_running": "Vérifier si un processus mixxx est en cours d'exécution (défaut : oui)",
+        "help_no_check_mixxx_running": "Ne pas vérifier si un processus mixxx est en cours (Mixxx ne doit pas être lancé !)",
+        "help_check_files_exist": "Après la réécriture, vérifier que tous les fichiers track_locations existent sur cette machine (défaut : oui)",
+        "help_no_check_files_exist": "Ne pas vérifier si les fichiers de morceaux existent",
+        "help_allow_missing_files": "En cas de fichiers de morceaux manquants, simplement avertir (ne pas interrompre)",
+        "help_verbose": "Sorties de debug",
+        "error_prefix": "ERREUR : {msg}",
+        "lock_failed": "Impossible d'obtenir le verrou {path} : {exc} - une autre synchronisation est-elle active ?",
+        "path_separator_debug": "Séparateur de chemin détecté dans la BD cible : {sep!r}",
+        "config_not_found": "Fichier de config introuvable : {path}",
+        "config_loaded": "Fichier de config : {path}",
+        "path_map_syntax": "--path-map attend ANCIEN=NOUVEAU, reçu : {item!r}",
+        "no_source_db": "Aucune base de données source indiquée (--source-db ou source_db dans la config)",
+        "keep_backups_range": "keep_backups doit être >= 1, valeur reçue : {value}",
+        "file_not_found": "Fichier introuvable : {path}",
+        "db_open_failed": "Impossible d'ouvrir la base de données ({path}) : {exc}",
+        "settings_read_failed": "Impossible de lire la table settings : {exc}",
+        "schema_version_missing": "{label} : l'entrée 'mixxx.schema.version' manque dans settings",
+        "schema_version_not_numeric": "{label} : schema.version n'est pas un nombre : {version!r}",
+        "schema_expected_mismatch": "La version de schéma ne correspond pas à la valeur exigée {expected} (source = {src}, cible = {dst})",
+        "schema_mismatch": "Incompatibilité de schéma : la BD source (B) a la version {src}, la BD cible (A) la version {dst}. Abandon. Veuillez mettre Mixxx à la même version sur les deux machines, ou définir --allow-schema-mismatch.",
+        "directories_read_failed": "{label} : impossible de lire la table directories : {exc}",
+        "no_path_map_match": "Aucune entrée path_map ne correspond au répertoire source {src!r}. Veuillez étendre path_map.",
+        "mapping_ambiguous": "Mapping non unique : {n_src} répertoires source {src_dirs} et {n_dst} répertoires cible {dst_dirs}. Veuillez configurer un path_map explicite.",
+        "warn_non_integer_ids": "AVERTISSEMENT : {table}.{col} contient {n} valeurs non entières (éventuellement des chemins) - veuillez vérifier manuellement.",
+        "integrity_failed": "integrity_check a échoué après la réécriture : {check}",
+        "rewrite_failed": "Erreur lors de la réécriture des chemins : {exc}",
+        "fk_regression": "foreign_key_check : {before} violations avant la réécriture, {after} après. Abandon.",
+        "source_db_not_found": "Base de données source introuvable : {path}",
+        "target_db_not_found": "Base de données cible introuvable : {target}. Elle est nécessaire pour lire les bons chemins cibles (directories).",
+        "mixxx_running": "Mixxx est encore en cours d'exécution (PID {pids}). Mixxx écrase la base de données en quittant - veuillez d'abord quitter Mixxx, ou définir --no-check-mixxx-running.",
+        "mixxx_check_ok": "Mixxx n'est pas en cours d'exécution - vérification réussie.",
+        "schema_versions": "Version de schéma : source (B) = {src}, cible (A) = {dst}",
+        "source_dirs": "Répertoires source (B) : {dirs}",
+        "target_dirs": "Répertoires cible (A) : {dirs}",
+        "mapping_line": "Mapping : {old}  ->  {new}",
+        "dry_run_counts": "Dry-Run : {n} track_locations, {n_hashes} entrées LibraryHashes sous {old} seraient déplacées vers {new}.",
+        "dry_run_nothing": "Dry-Run : rien d'écrit, aucune sauvegarde créée.",
+        "dry_run_files_missing": "Dry-Run : {missing} fichiers de morceaux mappés sur {total} n'existent pas encore sur cette machine.",
+        "files_checked": "{total} track_locations vérifiés par rapport au système de fichiers : tous existent.",
+        "files_missing": "{n} track_locations sur {total} n'existent pas sur cette machine (p. ex. {first}). Abandon - terminez d'abord la synchro des fichiers, ou définissez --allow-missing-files.",
+        "files_missing_warn": "AVERTISSEMENT : {n} track_locations sur {total} n'existent pas sur cette machine (p. ex. {first}).",
+        "rewritten": "Réécrit : {n_dirs} directories, {n_tracks} track_locations, {n_hashes} LibraryHashes : {old} -> {new}",
+        "rewritten_other": "  également réécrit : {items}",
+        "backup_deleted": "Ancienne sauvegarde supprimée : {name}",
+        "backup_created": "Sauvegarde créée : {path}",
+        "deployed": "Nouvelle base de données déployée : {target}",
+    },
+}
+
+LANG = "en"
+VERBOSE = False
+
+
+class SyncError(Exception):
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
+
+
+def t(key, **kwargs):
+    catalog = MESSAGES.get(LANG) or MESSAGES["en"]
+    msg = catalog.get(key) or MESSAGES["en"].get(key) or key
+    return msg.format(**kwargs) if kwargs else msg
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def debug(msg):
+    if VERBOSE:
+        print(f"DEBUG: {msg}", file=sys.stderr, flush=True)
+
+
+def default_settings_dir(os_name=None, platform=None):
+    """Platform-specific default for the Mixxx settings folder.
+
+    os_name/platform are injectable for tests (patching os.name breaks pathlib).
+    """
+    os_name = os_name or os.name
+    platform = platform or sys.platform
+    if os_name == "nt":
+        appdata = os.environ.get("APPDATA")
+        base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+        return str(base / "Mixxx")
+    if platform == "darwin":
+        return "~/Library/Application Support/Mixxx"
+    return "~/.mixxx"
+
+
+def default_config_dir():
+    """User config dir for the tool: XDG on POSIX, %APPDATA% on Windows."""
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+        return base / "mixxx-migrator"
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "mixxx-migrator"
+
+
+CONFIG_FILENAME = "mixxx-migrator.toml"
+
+
+def find_config_file(explicit):
+    """Config search order: 1. explicit --config (must exist), 2. CWD, 3. user config dir."""
+    if explicit is not None:
+        if not explicit.exists():
+            raise SyncError(t("config_not_found", path=explicit), EXIT_CONFIG)
+        return explicit
+    for candidate in (Path(CONFIG_FILENAME), default_config_dir() / CONFIG_FILENAME):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def acquire_lock(fh, lock_path):
+    """Exclusive lock on the lock file: fcntl on POSIX, msvcrt on Windows."""
+    if os.name == "posix":
+        import fcntl
+
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    else:
+        import msvcrt
+
+        fh.seek(0)
+        try:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        except OSError as exc:
+            raise SyncError(t("lock_failed", path=lock_path, exc=exc), EXIT_CONFIG)
+
+
+def env_language():
+    """Language from LC_ALL / LC_MESSAGES / LANG, e.g. de_DE.UTF-8 -> de. Fallback: en."""
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        val = os.environ.get(var)
+        if val:
+            lang = val.split(".")[0].split("_")[0].lower()
+            if lang in MESSAGES:
+                return lang
+            return "en"
+    return "en"
+
+
+def resolve_language(cfg_value, cli_value):
+    val = cli_value or cfg_value or "auto"
+    if val in MESSAGES:
+        return val
+    return env_language()
+
+
+def load_config(path):
+    """Loads a TOML config file. Missing file -> empty dict."""
+    import tomllib
+
+    if not path.exists():
+        return {}
+    with open(path, "rb") as fh:
+        return tomllib.load(fh)
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(prog="mixxx-migrator", description=t("description"))
+    p.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    p.add_argument("--config", type=Path, default=None, help=t("help_config"))
+    p.add_argument("--lang", choices=sorted(MESSAGES), default=None, help=t("help_lang"))
+    p.add_argument("--settings-dir", type=Path, default=None, help=t("help_settings_dir"))
+    p.add_argument("--db-filename", default=None, help=t("help_db_filename"))
+    p.add_argument("--source-db", type=Path, default=None, help=t("help_source_db"))
+    p.add_argument("--keep-backups", type=int, default=None, help=t("help_keep_backups"))
+    p.add_argument("--dry-run", dest="dry_run", action="store_true", default=None, help=t("help_dry_run"))
+    p.add_argument("--no-dry-run", dest="dry_run", action="store_false", default=None, help=t("help_no_dry_run"))
+    p.add_argument("--path-map", action="append", default=None, metavar="ALT=NEW", help=t("help_path_map"))
+    p.add_argument("--expected-schema-version", type=int, default=None, help=t("help_expected_schema_version"))
+    p.add_argument("--allow-schema-mismatch", action="store_true", default=None,
+                   help=t("help_allow_schema_mismatch"))
+    p.add_argument("--check-mixxx-running", dest="check_mixxx_running", action="store_true", default=None,
+                   help=t("help_check_mixxx_running"))
+    p.add_argument("--no-check-mixxx-running", dest="check_mixxx_running", action="store_false", default=None,
+                   help=t("help_no_check_mixxx_running"))
+    p.add_argument("--check-files-exist", dest="check_files_exist", action="store_true", default=None,
+                   help=t("help_check_files_exist"))
+    p.add_argument("--no-check-files-exist", dest="check_files_exist", action="store_false", default=None,
+                   help=t("help_no_check_files_exist"))
+    p.add_argument("--allow-missing-files", action="store_true", default=None,
+                   help=t("help_allow_missing_files"))
+    p.add_argument("-v", "--verbose", action="store_true", help=t("help_verbose"))
+    return p.parse_args(argv)
+
+
+def merge_config(args):
+    cfg = dict(DEFAULTS)
+    conf_path = find_config_file(args.config)
+    if conf_path:
+        log(t("config_loaded", path=conf_path.resolve()))
+        file_cfg = load_config(conf_path)
+    else:
+        file_cfg = {}
+    cfg.update({k: v for k, v in file_cfg.items() if k in cfg})
+    # CLI overrides config; None means "not set"
+    for key in ("settings_dir", "db_filename", "source_db", "keep_backups", "dry_run",
+                "expected_schema_version", "allow_schema_mismatch", "check_mixxx_running",
+                "check_files_exist", "allow_missing_files"):
+        val = getattr(args, key)
+        if val is not None:
+            cfg[key] = val
+    if args.lang:
+        cfg["language"] = args.lang
+    if args.path_map is not None:
+        cfg["path_map"] = {}
+        for item in args.path_map:
+            if "=" not in item:
+                raise SyncError(t("path_map_syntax", item=item), EXIT_CONFIG)
+            old, new = item.split("=", 1)
+            cfg["path_map"][old] = new
+    if not cfg["source_db"]:
+        raise SyncError(t("no_source_db"), EXIT_CONFIG)
+    if int(cfg["keep_backups"]) < 1:
+        raise SyncError(t("keep_backups_range", value=cfg["keep_backups"]), EXIT_CONFIG)
+    if not cfg["settings_dir"]:
+        cfg["settings_dir"] = default_settings_dir()
+    cfg["settings_dir"] = Path(cfg["settings_dir"]).expanduser()
+    cfg["source_db"] = Path(cfg["source_db"]).expanduser()
+    return cfg
+
+
+def connect_ro(path):
+    """Opens a SQLite DB read-only (URI mode=ro); the file is never written."""
+    if not path.exists():
+        raise SyncError(t("file_not_found", path=path), EXIT_CONFIG)
+    uri = path.resolve().as_uri() + "?mode=ro"
+    try:
+        return sqlite3.connect(uri, uri=True)
+    except sqlite3.Error as exc:
+        raise SyncError(t("db_open_failed", path=path, exc=exc), EXIT_DB)
+
+
+def get_setting(conn, name):
+    try:
+        row = conn.execute("SELECT value FROM settings WHERE name = ?", (name,)).fetchone()
+    except sqlite3.Error as exc:
+        raise SyncError(t("settings_read_failed", exc=exc), EXIT_DB)
+    return row[0] if row else None
+
+
+def read_schema_version(conn, label):
+    version = get_setting(conn, "mixxx.schema.version")
+    if version is None:
+        raise SyncError(t("schema_version_missing", label=label), EXIT_DB)
+    try:
+        return int(version)
+    except (TypeError, ValueError):
+        raise SyncError(t("schema_version_not_numeric", label=label, version=version), EXIT_DB)
+
+
+def check_schema_version(src_conn, dst_conn, expected, allow_mismatch):
+    v_src = read_schema_version(src_conn, "source DB (B)" if LANG == "en" else "Quell-DB (B)")
+    v_dst = read_schema_version(dst_conn, "target DB (A)" if LANG == "en" else "Ziel-DB (A)")
+    log(t("schema_versions", src=v_src, dst=v_dst))
+    if expected is not None and (v_src != int(expected) or v_dst != int(expected)):
+        raise SyncError(
+            t("schema_expected_mismatch", expected=expected, src=v_src, dst=v_dst),
+            EXIT_SCHEMA,
+        )
+    if v_src != v_dst and not allow_mismatch:
+        raise SyncError(
+            t("schema_mismatch", src=v_src, dst=v_dst),
+            EXIT_SCHEMA,
+        )
+
+
+def get_directories(conn, label):
+    try:
+        rows = conn.execute("SELECT directory FROM directories").fetchall()
+    except sqlite3.Error as exc:
+        raise SyncError(t("directories_read_failed", label=label, exc=exc), EXIT_DB)
+    return sorted(r[0] for r in rows)
+
+
+def prefix_match(path, prefix):
+    """Prefix match that treats '/' and '\\' as equivalent separators."""
+    path = path.replace("\\", "/")
+    prefix = prefix.replace("\\", "/").rstrip("/")
+    return path == prefix or path.startswith(prefix + "/")
+
+
+def detect_separator(conn):
+    """Path separator used in the DB: '\\' if directories contain backslashes, else '/'."""
+    for sql in (
+        "SELECT directory FROM directories LIMIT 1",
+        "SELECT directory FROM track_locations LIMIT 1",
+    ):
+        try:
+            row = conn.execute(sql).fetchone()
+        except sqlite3.Error:
+            continue
+        if row and row[0] and "\\" in row[0]:
+            return "\\"
+    return "/"
+
+
+def build_mapping(src_dirs, dst_dirs, path_map):
+    """Computes the mapping source path -> target path."""
+    if path_map:
+        mapping = {}
+        keys = sorted(path_map, key=len, reverse=True)  # longest prefix wins
+        for src in src_dirs:
+            for key in keys:
+                if prefix_match(src, key):
+                    mapping[src] = path_map[key]
+                    break
+            else:
+                raise SyncError(t("no_path_map_match", src=src), EXIT_MAPPING)
+        return mapping
+    if len(dst_dirs) == 1:
+        return {src: dst_dirs[0] for src in src_dirs}
+    if len(src_dirs) == 1:
+        return {src_dirs[0]: dst_dirs[0]}
+    raise SyncError(
+        t("mapping_ambiguous", n_src=len(src_dirs), src_dirs=src_dirs,
+          n_dst=len(dst_dirs), dst_dirs=dst_dirs),
+        EXIT_MAPPING,
+    )
+
+
+def warn_on_path_like_ids(conn):
+    """Warns if library.location / track_analysis.track_id contain paths instead of IDs."""
+    for table, col in (("library", "location"), ("track_analysis", "track_id")):
+        try:
+            n = conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE typeof({col}) != 'integer'"
+            ).fetchone()[0]
+        except sqlite3.Error:
+            continue
+        if n:
+            log(t("warn_non_integer_ids", table=table, col=col, n=n))
+
+
+# Tables whose column holds exactly one directory path (like `directories`)
+DIRECTORY_PATH_TABLES = [("LibraryHashes", "directory_path")]
+
+# Tables from other DJ software whose path columns hold <directory><sep><rest>
+LOCATION_PREFIX_TABLES = [
+    ("itunes_library", "location"),
+    ("traktor_library", "location"),
+    ("rhythmbox_library", "location"),
+    ("rekordbox_library", "location"),
+    ("rekordbox_library", "analyze_path"),
+    ("serato_library", "location"),
+]
+
+
+def table_exists(conn, name):
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone()
+    return row is not None
+
+
+def rewrite_db(conn, mapping, sep="/"):
+    """Rewrites the paths in directories/track_locations/LibraryHashes and the
+    location columns of the foreign-library tables. Returns stats per mapping.
+
+    `sep` is the path separator used in the target DB ('/' or '\\' on Windows).
+    """
+    stats = {}
+    try:
+        with conn:  # one transaction; rollback on error
+            for old, new in mapping.items():
+                cur = conn.execute(
+                    "UPDATE directories SET directory = ? WHERE directory = ?", (new, old)
+                )
+                n_dirs = cur.rowcount
+                cur = conn.execute(
+                    "UPDATE track_locations SET directory = ?, location = ? || ? || filename "
+                    "WHERE directory = ?",
+                    (new, new, sep, old),
+                )
+                n_tracks = cur.rowcount
+                n_hashes = 0
+                if table_exists(conn, "LibraryHashes"):
+                    cur = conn.execute(
+                        "UPDATE LibraryHashes SET directory_path = ? WHERE directory_path = ?",
+                        (new, old),
+                    )
+                    n_hashes = cur.rowcount
+                n_other = {}
+                for table, col in LOCATION_PREFIX_TABLES:
+                    if not table_exists(conn, table):
+                        continue
+                    cur = conn.execute(
+                        f"UPDATE {table} SET {col} = ? || substr({col}, ?) "
+                        f"WHERE {col} LIKE ?",
+                        (new, len(old) + 1, old + sep + "%"),
+                    )
+                    if cur.rowcount:
+                        n_other[f"{table}.{col}"] = cur.rowcount
+                stats[old] = {"new": new, "directories": n_dirs, "tracks": n_tracks,
+                              "hashes": n_hashes, "other": n_other}
+            check = conn.execute("PRAGMA integrity_check").fetchone()[0]
+            if check != "ok":
+                raise SyncError(t("integrity_failed", check=check), EXIT_DB)
+    except sqlite3.Error as exc:
+        raise SyncError(t("rewrite_failed", exc=exc), EXIT_DB)
+    return stats
+
+
+def count_fk_violations(conn):
+    try:
+        return len(conn.execute("PRAGMA foreign_key_check").fetchall())
+    except sqlite3.Error:
+        return 0
+
+
+def make_backup(target, backup_dir, keep):
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    dest = backup_dir / f"{target.name}.{ts}.bak"
+    shutil.copy2(target, dest)
+    rotate_backups(backup_dir, target.name, keep)
+    return dest
+
+
+def rotate_backups(backup_dir, db_filename, keep):
+    """Deletes the oldest backups until only `keep` remain.
+
+    Backups are named <db_filename>.<UTC timestamp>.bak; lexicographic order of
+    the names equals chronological order.
+    """
+    backups = sorted(backup_dir.glob(f"{db_filename}.*.bak"))
+    while len(backups) > keep:
+        oldest = backups.pop(0)
+        oldest.unlink()
+        log(t("backup_deleted", name=oldest.name))
+
+
+def deploy(work_path, target):
+    """Atomically replaces the target file; cleans up any -wal/-shm sidecars."""
+    for suffix in ("-wal", "-shm"):
+        side = Path(str(target) + suffix)
+        if side.exists():
+            side.unlink()
+            debug(f"Removed sidecar file: {side.name}")
+    os.replace(work_path, target)
+    if os.name == "posix":
+        # fsync the directory so the rename is durable; not possible on Windows
+        fd = os.open(target.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _find_mixxx_pids_proc():
+    """Linux: scan /proc/*/comm for processes named 'mixxx'."""
+    pids = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_text().strip()
+        except OSError:
+            continue
+        if comm == "mixxx":
+            pids.append(int(entry.name))
+    return pids
+
+
+def _find_mixxx_pids_pgrep():
+    """Fallback (e.g. macOS, no /proc): pgrep -x mixxx."""
+    import subprocess
+
+    try:
+        out = subprocess.run(["pgrep", "-x", "mixxx"], capture_output=True, text=True)
+    except OSError:
+        return []
+    return [int(line) for line in out.stdout.split() if line.strip().isdigit()]
+
+
+def _find_mixxx_pids_windows():
+    """Windows: enumerate processes via CreateToolhelp32Snapshot, match mixxx.exe."""
+    import ctypes
+    from ctypes import wintypes
+
+    TH32CS_SNAPPROCESS = 0x2
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap in (-1, 0xFFFFFFFF):
+        return []
+    pids = []
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if not kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+            return []
+        while True:
+            if entry.szExeFile.lower() == "mixxx.exe":
+                pids.append(entry.th32ProcessID)
+            if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                break
+    finally:
+        kernel32.CloseHandle(snap)
+    return pids
+
+
+def find_mixxx_pids():
+    """PIDs of all running processes whose executable name is 'mixxx' (platform-specific)."""
+    if os.name == "nt":
+        return _find_mixxx_pids_windows()
+    if Path("/proc").is_dir():
+        return _find_mixxx_pids_proc()
+    return _find_mixxx_pids_pgrep()
+
+
+def check_mixxx_not_running():
+    pids = find_mixxx_pids()
+    if pids:
+        raise SyncError(t("mixxx_running", pids=", ".join(map(str, sorted(pids)))), EXIT_MIXXX_RUNNING)
+
+
+def check_track_files(conn, allow_missing):
+    """Checks that every track_locations.location exists on the local filesystem."""
+    rows = conn.execute("SELECT location FROM track_locations").fetchall()
+    total = len(rows)
+    missing = [r[0] for r in rows if not Path(r[0]).exists()]
+    if not missing:
+        log(t("files_checked", total=total))
+        return
+    if allow_missing:
+        log(t("files_missing_warn", n=len(missing), total=total, first=missing[0]))
+    else:
+        raise SyncError(
+            t("files_missing", n=len(missing), total=total, first=missing[0]),
+            EXIT_FILES_MISSING,
+        )
+
+
+def count_missing_after_mapping(conn, mapping):
+    """Simulates the rewrite and counts mapped track files missing on this machine."""
+    total = missing = 0
+    for old, new in mapping.items():
+        for (loc,) in conn.execute(
+            "SELECT location FROM track_locations WHERE directory = ?", (old,)
+        ):
+            total += 1
+            if not Path(new + loc[len(old):]).exists():
+                missing += 1
+    return total, missing
+
+
+def main(argv=None):
+    global VERBOSE, LANG
+    # Pre-parse --lang so that even --help output is localized
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--lang", choices=sorted(MESSAGES), default=None)
+    known, _ = pre.parse_known_args(argv)
+    LANG = known.lang or env_language()
+    args = parse_args(argv)
+    VERBOSE = args.verbose
+    try:
+        cfg = merge_config(args)
+    except SyncError as exc:
+        LANG = env_language()  # config not merged yet; env language for the error
+        if args.lang:
+            LANG = args.lang
+        print(t("error_prefix", msg=exc), file=sys.stderr)
+        return exc.code
+    LANG = resolve_language(cfg["language"], args.lang)
+
+    settings_dir = cfg["settings_dir"]
+    db_filename = cfg["db_filename"]
+    target = settings_dir / db_filename
+    source = cfg["source_db"]
+
+    try:
+        if not source.exists():
+            raise SyncError(t("source_db_not_found", path=source), EXIT_CONFIG)
+        settings_dir.mkdir(parents=True, exist_ok=True)
+        if not target.exists():
+            raise SyncError(t("target_db_not_found", target=target), EXIT_CONFIG)
+
+        # Lock against parallel runs
+        lock_path = settings_dir / ".mixxx-migrator.lock"
+        lock_fh = open(lock_path, "a+")
+        try:
+            acquire_lock(lock_fh, lock_path)
+            return run(cfg, source, target)
+        finally:
+            lock_fh.close()
+    except SyncError as exc:
+        print(t("error_prefix", msg=exc), file=sys.stderr)
+        return exc.code
+
+
+def run(cfg, source, target):
+    settings_dir = cfg["settings_dir"]
+    db_filename = cfg["db_filename"]
+
+    if cfg["check_mixxx_running"]:
+        check_mixxx_not_running()
+        debug(t("mixxx_check_ok"))
+
+    src = connect_ro(source)
+    dst = connect_ro(target)
+    try:
+        check_schema_version(src, dst, cfg["expected_schema_version"], cfg["allow_schema_mismatch"])
+
+        src_dirs = get_directories(src, "source DB (B)" if LANG == "en" else "Quell-DB (B)")
+        dst_dirs = get_directories(dst, "target DB (A)" if LANG == "en" else "Ziel-DB (A)")
+        log(t("source_dirs", dirs=src_dirs))
+        log(t("target_dirs", dirs=dst_dirs))
+
+        mapping = build_mapping(src_dirs, dst_dirs, cfg["path_map"])
+        for old, new in mapping.items():
+            log(t("mapping_line", old=old, new=new))
+
+        sep = detect_separator(dst)  # the target DB (A) defines the separator of new locations
+        debug(t("path_separator_debug", sep=sep))
+
+        warn_on_path_like_ids(src)
+        fk_before = count_fk_violations(src)
+
+        if cfg["dry_run"]:
+            for old in mapping:
+                n = src.execute(
+                    "SELECT COUNT(*) FROM track_locations WHERE directory = ?", (old,)
+                ).fetchone()[0]
+                n_hashes = 0
+                if table_exists(src, "LibraryHashes"):
+                    n_hashes = src.execute(
+                        "SELECT COUNT(*) FROM LibraryHashes WHERE directory_path = ?", (old,)
+                    ).fetchone()[0]
+                log(t("dry_run_counts", n=n, n_hashes=n_hashes, old=old, new=mapping[old]))
+            if cfg["check_files_exist"]:
+                total, missing = count_missing_after_mapping(src, mapping)
+                if missing:
+                    log(t("dry_run_files_missing", missing=missing, total=total))
+            log(t("dry_run_nothing"))
+            return EXIT_OK
+
+        # Working copy of the source DB (consistent copy via sqlite backup API)
+        work_path = settings_dir / f".{db_filename}.work.{os.getpid()}"
+        if work_path.exists():
+            work_path.unlink()
+        work = sqlite3.connect(work_path)
+        try:
+            src.backup(work)
+            stats = rewrite_db(work, mapping, sep)
+            fk_after = count_fk_violations(work)
+            if fk_after > fk_before:
+                raise SyncError(t("fk_regression", before=fk_before, after=fk_after), EXIT_DB)
+            if cfg["check_files_exist"]:
+                check_track_files(work, cfg["allow_missing_files"])
+            work.commit()
+        finally:
+            work.close()
+
+        for old, s in stats.items():
+            log(t("rewritten", n_dirs=s["directories"], n_tracks=s["tracks"],
+                  n_hashes=s["hashes"], old=old, new=s["new"]))
+            if s["other"]:
+                log(t("rewritten_other", items=", ".join(f"{k} ({v})" for k, v in s["other"].items())))
+
+        backup_dir = settings_dir / "backups"
+        backup = make_backup(target, backup_dir, int(cfg["keep_backups"]))
+        log(t("backup_created", path=backup))
+
+        deploy(work_path, target)
+        log(t("deployed", target=target))
+        return EXIT_OK
+    finally:
+        src.close()
+        dst.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,528 @@
+# Copyright (C) 2026 Jakob Steltner
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+TOOL = REPO / "mixxx-migrator.py"
+EXAMPLE = REPO / "example-data" / "mixxxdb.sqlite"
+
+SRC_DIR_B = "/example/music"
+DST_DIR_A = "/home/test/Music"
+
+
+def run_tool(*args, skip_mixxx_check=True, file_check=False, lang="en", env=None, cwd=None):
+    """Führt das Tool aus. Default werden die Mixxx-Läuft-Prüfung und die
+    Datei-Existenz-Prüfung abgeschaltet und Englisch gesetzt, damit die Tests
+    unabhängig vom Systemzustand sind (file_check=True schaltet die Datei-Prüfung an)."""
+    cmd = [sys.executable, str(TOOL)]
+    if skip_mixxx_check:
+        cmd.append("--no-check-mixxx-running")
+    if not file_check:
+        cmd.append("--no-check-files-exist")
+    if lang:
+        cmd += ["--lang", lang]
+    cmd += [str(a) for a in args]
+    return subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=cwd)
+
+
+def make_dst_db(path, directory=DST_DIR_A, schema_version="40"):
+    """Minimale Ziel-DB auf A: settings (Schema-Version) + directories."""
+    if path.exists():
+        path.unlink()
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE settings (name TEXT UNIQUE NOT NULL, value TEXT, "
+        "locked INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0)"
+    )
+    for key in ("mixxx.schema.version", "mixxx.schema.last_used_version"):
+        conn.execute("INSERT INTO settings(name, value) VALUES (?, ?)", (key, schema_version))
+    conn.execute("INSERT INTO settings(name, value) VALUES ('mixxx.schema.min_compatible_version', '3')")
+    conn.execute("CREATE TABLE directories (directory TEXT UNIQUE)")
+    conn.execute("INSERT INTO directories(directory) VALUES (?)", (directory,))
+    conn.commit()
+    conn.close()
+
+
+def add_second_directory(src_db, directory="/other/lib"):
+    conn = sqlite3.connect(src_db)
+    conn.execute("INSERT INTO directories(directory) VALUES (?)", (directory,))
+    conn.execute(
+        "INSERT INTO track_locations(location, filename, directory) VALUES (?, ?, ?)",
+        (f"{directory}/a.mp3", "a.mp3", directory),
+    )
+    conn.commit()
+    conn.close()
+
+
+@pytest.fixture
+def src_db(tmp_path):
+    p = tmp_path / "src" / "mixxxdb.sqlite"
+    p.parent.mkdir()
+    shutil.copy2(EXAMPLE, p)
+    return p
+
+
+@pytest.fixture
+def dst_env(tmp_path):
+    settings = tmp_path / "settings"
+    settings.mkdir()
+    dst = settings / "mixxxdb.sqlite"
+    make_dst_db(dst)
+    return settings, dst
+
+
+def query(db, sql, params=()):
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        return conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+
+def test_sync_1_to_1(dst_env, src_db):
+    settings, dst = dst_env
+    r = run_tool("--source-db", src_db, "--settings-dir", settings)
+    assert r.returncode == 0, r.stderr
+
+    assert query(dst, "SELECT directory FROM directories") == [(DST_DIR_A,)]
+    # LibraryHashes.directory_path wurde mit umgeschrieben
+    assert query(dst, "SELECT directory_path FROM LibraryHashes") == [(DST_DIR_A,)]
+    rows = query(dst, "SELECT location, filename, directory FROM track_locations")
+    assert len(rows) == 121
+    for location, filename, directory in rows:
+        assert directory == DST_DIR_A
+        assert location == f"{DST_DIR_A}/{filename}"
+    # library.location/track_analysis.track_id bleiben unveränderte IDs
+    lib = query(dst, "SELECT COUNT(*) FROM library")
+    assert lib[0][0] > 0
+    assert query(dst, "PRAGMA integrity_check") == [("ok",)]
+    # Backup wurde angelegt
+    backups = list((settings / "backups").glob("mixxxdb.sqlite.*.bak"))
+    assert len(backups) == 1
+
+
+def test_dry_run_changes_nothing(dst_env, src_db):
+    settings, dst = dst_env
+    before = dst.read_bytes()
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, "--dry-run")
+    assert r.returncode == 0, r.stderr
+    assert "Dry-Run" in r.stdout
+    assert dst.read_bytes() == before
+    assert not (settings / "backups").exists() or not list((settings / "backups").glob("*.bak"))
+
+
+def test_schema_mismatch_aborts(dst_env, src_db, tmp_path):
+    settings, dst = dst_env
+    make_dst_db(dst, schema_version="39")  # Ziel-DB auf anderem Schema-Stand
+    before = dst.read_bytes()
+    r = run_tool("--source-db", src_db, "--settings-dir", settings)
+    assert r.returncode == 5
+    assert "Schema mismatch" in r.stderr
+    assert dst.read_bytes() == before
+    assert not (settings / "backups").exists()
+
+
+def test_expected_schema_version(dst_env, src_db):
+    settings, dst = dst_env
+    r = run_tool("--source-db", src_db, "--settings-dir", settings,
+                 "--expected-schema-version", "41")
+    assert r.returncode == 5
+    r = run_tool("--source-db", src_db, "--settings-dir", settings,
+                 "--expected-schema-version", "40")
+    assert r.returncode == 0, r.stderr
+
+
+def test_allow_schema_mismatch_flag(dst_env, src_db):
+    settings, dst = dst_env
+    make_dst_db(dst, schema_version="39")
+    r = run_tool("--source-db", src_db, "--settings-dir", settings,
+                 "--allow-schema-mismatch")
+    assert r.returncode == 0, r.stderr
+
+
+def test_backup_rotation(dst_env, src_db):
+    settings, dst = dst_env
+    for _ in range(3):
+        r = run_tool("--source-db", src_db, "--settings-dir", settings,
+                     "--keep-backups", "2")
+        assert r.returncode == 0, r.stderr
+    backups = sorted((settings / "backups").glob("mixxxdb.sqlite.*.bak"))
+    assert len(backups) == 2
+
+
+def test_ambiguous_mapping_aborts(dst_env, src_db):
+    settings, dst = dst_env
+    add_second_directory(src_db)
+    # Ziel hat ebenfalls zwei Directories -> Auto-Mapping uneindeutig
+    conn = sqlite3.connect(dst)
+    conn.execute("INSERT INTO directories(directory) VALUES ('/home/test/Other')")
+    conn.commit()
+    conn.close()
+    before = dst.read_bytes()
+    r = run_tool("--source-db", src_db, "--settings-dir", settings)
+    assert r.returncode == 3
+    assert "path_map" in r.stderr
+    assert dst.read_bytes() == before
+
+
+def test_explicit_path_map_longest_prefix_wins(dst_env, src_db):
+    settings, dst = dst_env
+    add_second_directory(src_db)
+    r = run_tool(
+        "--source-db", src_db, "--settings-dir", settings,
+        "--path-map", f"{SRC_DIR_B}={DST_DIR_A}",
+        "--path-map", "/other/lib=/home/test/Other",
+        "--path-map", "/data=/should-not-win",
+    )
+    assert r.returncode == 0, r.stderr
+    dirs = [row[0] for row in query(dst, "SELECT DISTINCT directory FROM track_locations")]
+    assert sorted(dirs) == sorted([DST_DIR_A, "/home/test/Other"])
+    loc = query(dst, "SELECT location FROM track_locations WHERE filename = 'a.mp3'")
+    assert loc == [("/home/test/Other/a.mp3",)]
+
+
+def test_idempotent(dst_env, src_db):
+    settings, dst = dst_env
+    assert run_tool("--source-db", src_db, "--settings-dir", settings).returncode == 0
+    first = query(dst, "SELECT location, directory FROM track_locations ORDER BY id")
+    assert run_tool("--source-db", src_db, "--settings-dir", settings).returncode == 0
+    second = query(dst, "SELECT location, directory FROM track_locations ORDER BY id")
+    assert first == second
+
+
+def test_missing_source_db(dst_env, tmp_path):
+    settings, _ = dst_env
+    r = run_tool("--source-db", tmp_path / "gibts-nicht.sqlite", "--settings-dir", settings)
+    assert r.returncode == 2
+
+
+def test_missing_target_db(src_db, tmp_path):
+    settings = tmp_path / "leer"
+    settings.mkdir()
+    r = run_tool("--source-db", src_db, "--settings-dir", settings)
+    assert r.returncode == 2
+
+
+def test_config_file(dst_env, src_db, tmp_path):
+    settings, dst = dst_env
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        f'settings_dir = "{settings}"\n'
+        f'source_db = "{src_db}"\n'
+        f'keep_backups = 3\n'
+        f'[path_map]\n'
+        f'"{SRC_DIR_B}" = "{DST_DIR_A}"\n'
+    )
+    r = run_tool("--config", cfg)
+    assert r.returncode == 0, r.stderr
+    assert query(dst, "SELECT directory FROM directories") == [(DST_DIR_A,)]
+
+
+def test_config_explicit_missing_aborts(tmp_path):
+    r = run_tool("--config", tmp_path / "gibts-nicht.toml")
+    assert r.returncode == 2
+    assert "not found" in r.stderr
+
+
+def test_config_search_cwd(dst_env, src_db, tmp_path):
+    settings, dst = dst_env
+    (tmp_path / "mixxx-migrator.toml").write_text(
+        f'settings_dir = "{settings}"\nsource_db = "{src_db}"\n'
+    )
+    r = run_tool(cwd=tmp_path)  # kein --config -> CWD gewinnt
+    assert r.returncode == 0, r.stderr
+    assert "mixxx-migrator.toml" in r.stdout
+    assert query(dst, "SELECT directory FROM directories") == [(DST_DIR_A,)]
+
+
+def test_config_search_user_dir(dst_env, src_db, tmp_path):
+    settings, dst = dst_env
+    xdg = tmp_path / "xdg"
+    (xdg / "mixxx-migrator").mkdir(parents=True)
+    user_cfg = xdg / "mixxx-migrator" / "mixxx-migrator.toml"
+    user_cfg.write_text(f'settings_dir = "{settings}"\nsource_db = "{src_db}"\n')
+    empty_cwd = tmp_path / "leer"
+    empty_cwd.mkdir()
+    env = dict(os.environ)
+    env["XDG_CONFIG_HOME"] = str(xdg)
+    r = run_tool(cwd=empty_cwd, env=env)
+    assert r.returncode == 0, r.stderr
+    assert str(user_cfg) in r.stdout
+
+
+def test_config_cwd_beats_user_dir(dst_env, src_db, tmp_path):
+    settings, dst = dst_env
+    xdg = tmp_path / "xdg"
+    (xdg / "mixxx-migrator").mkdir(parents=True)
+    (xdg / "mixxx-migrator" / "mixxx-migrator.toml").write_text(
+        f'settings_dir = "/nonexistent"\nsource_db = "{src_db}"\n'
+    )
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    cwd_cfg = cwd / "mixxx-migrator.toml"
+    cwd_cfg.write_text(f'settings_dir = "{settings}"\nsource_db = "{src_db}"\n')
+    env = dict(os.environ)
+    env["XDG_CONFIG_HOME"] = str(xdg)
+    r = run_tool(cwd=cwd, env=env)
+    assert r.returncode == 0, r.stderr
+    assert str(cwd_cfg) in r.stdout
+
+
+@pytest.fixture
+def fake_mixxx(tmp_path):
+    """Startet einen Prozess, dessen Dateiname 'mixxx' ist (Kopie von sleep). POSIX only."""
+    if os.name != "posix":
+        pytest.skip("fake-Prozess via sleep-Kopie nur auf POSIX")
+    sleep = shutil.which("sleep")
+    if sleep is None:
+        pytest.skip("sleep-Binary nicht gefunden")
+    exe = tmp_path / "mixxx"
+    shutil.copy(sleep, exe)
+    proc = subprocess.Popen([str(exe), "60"])
+    try:
+        yield proc
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def test_mixxx_running_aborts_by_default(dst_env, src_db, fake_mixxx):
+    settings, dst = dst_env
+    before = dst.read_bytes()
+    r = run_tool("--source-db", src_db, "--settings-dir", settings,
+                 skip_mixxx_check=False)  # Prüfung default an
+    assert r.returncode == 6
+    assert "Mixxx is still running" in r.stderr
+    assert dst.read_bytes() == before
+    assert not (settings / "backups").exists()
+
+
+def test_mixxx_running_check_disabled(dst_env, src_db, fake_mixxx):
+    settings, dst = dst_env
+    r = run_tool("--source-db", src_db, "--settings-dir", settings,
+                 "--no-check-mixxx-running", skip_mixxx_check=False)
+    assert r.returncode == 0, r.stderr
+    assert query(dst, "SELECT directory FROM directories") == [(DST_DIR_A,)]
+
+
+def test_check_mixxx_not_running_unit(monkeypatch):
+    m = import_tool()
+
+    monkeypatch.setattr(m, "find_mixxx_pids", lambda: [])
+    m.check_mixxx_not_running()  # kein Fehler
+
+    monkeypatch.setattr(m, "find_mixxx_pids", lambda: [123, 456])
+    with pytest.raises(m.SyncError) as exc:
+        m.check_mixxx_not_running()
+    assert exc.value.code == 6
+
+
+def test_language_german_cli(dst_env, src_db):
+    settings, dst = dst_env
+    make_dst_db(dst, schema_version="39")
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, lang="de")
+    assert r.returncode == 5
+    assert "Schema-Mismatch" in r.stderr
+
+
+def test_language_german_from_env(dst_env, src_db):
+    settings, dst = dst_env
+    make_dst_db(dst, schema_version="39")
+    env = dict(os.environ)
+    env["LANG"] = "de_DE.UTF-8"
+    env.pop("LC_ALL", None)
+    env.pop("LC_MESSAGES", None)
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, lang=None, env=env)
+    assert r.returncode == 5
+    assert "Schema-Mismatch" in r.stderr
+
+
+def test_language_english_from_env(dst_env, src_db):
+    settings, dst = dst_env
+    make_dst_db(dst, schema_version="39")
+    env = dict(os.environ)
+    env["LANG"] = "en_US.UTF-8"
+    env.pop("LC_ALL", None)
+    env.pop("LC_MESSAGES", None)
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, lang=None, env=env)
+    assert r.returncode == 5
+    assert "Schema mismatch" in r.stderr
+
+
+def test_language_french_cli(dst_env, src_db):
+    settings, dst = dst_env
+    make_dst_db(dst, schema_version="39")
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, lang="fr")
+    assert r.returncode == 5
+    assert "Incompatibilité de schéma" in r.stderr
+
+
+def test_language_french_from_env(dst_env, src_db):
+    settings, dst = dst_env
+    make_dst_db(dst, schema_version="39")
+    env = dict(os.environ)
+    env["LANG"] = "fr_FR.UTF-8"
+    env.pop("LC_ALL", None)
+    env.pop("LC_MESSAGES", None)
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, lang=None, env=env)
+    assert r.returncode == 5
+    assert "Incompatibilité de schéma" in r.stderr
+
+
+def make_music_files(src_db, music_dir):
+    """Legt für alle track_locations der Quell-DB leere Dateien unter music_dir an."""
+    conn = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True)
+    rows = conn.execute("SELECT location FROM track_locations").fetchall()
+    conn.close()
+    for (loc,) in rows:
+        (music_dir / Path(loc).name).touch()
+    return len(rows)
+
+
+def test_files_exist_ok(dst_env, src_db, tmp_path):
+    settings, dst = dst_env
+    music = tmp_path / "music"
+    music.mkdir()
+    n = make_music_files(src_db, music)
+    make_dst_db(dst, directory=str(music))
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, file_check=True)
+    assert r.returncode == 0, r.stderr
+    assert f"Checked {n} track_locations" in r.stdout
+    assert query(dst, "SELECT directory FROM directories") == [(str(music),)]
+
+
+def test_files_missing_aborts(dst_env, src_db, tmp_path):
+    settings, dst = dst_env
+    music = tmp_path / "music"
+    music.mkdir()
+    make_music_files(src_db, music)
+    # eine Datei entfernen -> Existenz-Prüfung muss abbrechen
+    victim = next(music.iterdir())
+    victim.unlink()
+    make_dst_db(dst, directory=str(music))
+    before = dst.read_bytes()
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, file_check=True)
+    assert r.returncode == 7
+    assert "do not exist" in r.stderr
+    assert dst.read_bytes() == before
+    assert not (settings / "backups").exists()
+
+
+def test_allow_missing_files(dst_env, src_db, tmp_path):
+    settings, dst = dst_env
+    music = tmp_path / "music"
+    music.mkdir()
+    make_music_files(src_db, music)
+    next(music.iterdir()).unlink()
+    make_dst_db(dst, directory=str(music))
+    r = run_tool("--source-db", src_db, "--settings-dir", settings,
+                 "--allow-missing-files", file_check=True)
+    assert r.returncode == 0, r.stderr
+    assert "WARNING" in r.stdout
+
+
+def test_dry_run_reports_missing_files(dst_env, src_db, tmp_path):
+    settings, dst = dst_env
+    music = tmp_path / "music"
+    music.mkdir()
+    make_dst_db(dst, directory=str(music))  # keine Dateien -> alle fehlen
+    r = run_tool("--source-db", src_db, "--settings-dir", settings,
+                 "--dry-run", file_check=True)
+    assert r.returncode == 0, r.stderr
+    assert "do not exist" in r.stdout
+    assert not (settings / "backups").exists()
+
+
+def test_version():
+    r = run_tool("--version", skip_mixxx_check=False)
+    assert r.returncode == 0
+    assert "mixxx-migrator 1.0.0" in r.stdout
+
+
+def test_help_localized():
+    r_en = run_tool("--help", lang="en", skip_mixxx_check=False)
+    assert "Sync a Mixxx database" in r_en.stdout
+    r_de = run_tool("--help", lang="de", skip_mixxx_check=False)
+    assert "Mixxx-Datenbank von Rechner B" in r_de.stdout
+    r_fr = run_tool("--help", lang="fr", skip_mixxx_check=False)
+    assert "base de données Mixxx de la machine B" in r_fr.stdout
+
+
+def test_message_catalogs_have_same_keys():
+    m = import_tool()
+    keys = set(m.MESSAGES["en"])
+    for lang, catalog in m.MESSAGES.items():
+        assert set(catalog) == keys, f"catalog {lang!r} differs from 'en'"
+
+
+def import_tool():
+    """Lädt das Tool als Modul (Dateiname mit Bindestrich -> importlib)."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("mixxx_migrator", TOOL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_default_settings_dir(monkeypatch, tmp_path):
+    m = import_tool()
+    assert m.default_settings_dir(os_name="posix", platform="linux") == "~/.mixxx"
+    assert m.default_settings_dir(os_name="posix", platform="darwin") == "~/Library/Application Support/Mixxx"
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    assert m.default_settings_dir(os_name="nt", platform="win32") == str(tmp_path / "Mixxx")
+
+
+def test_detect_separator(tmp_path):
+    m = import_tool()
+    db = tmp_path / "t.sqlite"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE directories (directory TEXT UNIQUE)")
+    conn.execute("INSERT INTO directories VALUES (?)", ("C:\\Music\\Lib",))
+    assert m.detect_separator(conn) == "\\"
+    conn.execute("UPDATE directories SET directory = '/home/test/Music'")
+    assert m.detect_separator(conn) == "/"
+    conn.close()
+
+
+def test_backslash_paths_windows_style(dst_env, src_db):
+    """DBs mit Backslash-Pfaden (Windows-Stil) -> location wird mit '\\' gebaut."""
+    settings, dst = dst_env
+    make_dst_db(dst, directory="C:\\Music\\Lib")
+    conn = sqlite3.connect(src_db)
+    conn.execute("UPDATE directories SET directory = replace(directory, '/', '\\')")
+    conn.execute("UPDATE LibraryHashes SET directory_path = replace(directory_path, '/', '\\')")
+    conn.execute(
+        "UPDATE track_locations SET directory = replace(directory, '/', '\\'), "
+        "location = replace(location, '/', '\\')"
+    )
+    conn.commit()
+    conn.close()
+    r = run_tool("--source-db", src_db, "--settings-dir", settings)
+    assert r.returncode == 0, r.stderr
+    assert query(dst, "SELECT directory FROM directories") == [("C:\\Music\\Lib",)]
+    assert query(dst, "SELECT directory_path FROM LibraryHashes") == [("C:\\Music\\Lib",)]
+    rows = query(dst, "SELECT location, filename, directory FROM track_locations")
+    assert len(rows) == 121
+    for location, filename, directory in rows:
+        assert location == directory + "\\" + filename
