@@ -36,7 +36,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 EXIT_OK = 0
 EXIT_CONFIG = 2      # config/path errors, missing files
@@ -122,6 +122,10 @@ MESSAGES = {
         "backup_deleted": "Old backup deleted: {name}",
         "backup_created": "Backup created: {path}",
         "deployed": "New database deployed: {target}",
+        "label_source_db": "source DB (B)",
+        "label_target_db": "target DB (A)",
+        "sidecar_removed": "Removed sidecar file: {name}",
+        "debug_prefix": "DEBUG: {msg}",
     },
     "de": {
         "description": "Mixxx-Datenbank von Rechner B pfad-korrigiert auf Rechner A einspielen.",
@@ -183,6 +187,10 @@ MESSAGES = {
         "backup_deleted": "Altes Backup gelöscht: {name}",
         "backup_created": "Backup angelegt: {path}",
         "deployed": "Neue Datenbank eingespielt: {target}",
+        "label_source_db": "Quell-DB (B)",
+        "label_target_db": "Ziel-DB (A)",
+        "sidecar_removed": "Sidecar-Datei entfernt: {name}",
+        "debug_prefix": "DEBUG: {msg}",
     },
     "fr": {
         "description": "Synchroniser une base de données Mixxx de la machine B, avec correction des chemins, sur la machine A.",
@@ -244,6 +252,10 @@ MESSAGES = {
         "backup_deleted": "Ancienne sauvegarde supprimée : {name}",
         "backup_created": "Sauvegarde créée : {path}",
         "deployed": "Nouvelle base de données déployée : {target}",
+        "label_source_db": "BD source (B)",
+        "label_target_db": "BD cible (A)",
+        "sidecar_removed": "Fichier sidecar supprimé : {name}",
+        "debug_prefix": "DEBUG : {msg}",
     },
 }
 
@@ -269,7 +281,7 @@ def log(msg):
 
 def debug(msg):
     if VERBOSE:
-        print(f"DEBUG: {msg}", file=sys.stderr, flush=True)
+        print(t("debug_prefix", msg=msg), file=sys.stderr, flush=True)
 
 
 def default_settings_dir(os_name=None, platform=None):
@@ -454,8 +466,8 @@ def read_schema_version(conn, label):
 
 
 def check_schema_version(src_conn, dst_conn, expected, allow_mismatch):
-    v_src = read_schema_version(src_conn, "source DB (B)" if LANG == "en" else "Quell-DB (B)")
-    v_dst = read_schema_version(dst_conn, "target DB (A)" if LANG == "en" else "Ziel-DB (A)")
+    v_src = read_schema_version(src_conn, t("label_source_db"))
+    v_dst = read_schema_version(dst_conn, t("label_target_db"))
     log(t("schema_versions", src=v_src, dst=v_dst))
     if expected is not None and (v_src != int(expected) or v_dst != int(expected)):
         raise SyncError(
@@ -640,7 +652,7 @@ def deploy(work_path, target):
         side = Path(str(target) + suffix)
         if side.exists():
             side.unlink()
-            debug(f"Removed sidecar file: {side.name}")
+            debug(t("sidecar_removed", name=side.name))
     os.replace(work_path, target)
     if os.name == "posix":
         # fsync the directory so the rename is durable; not possible on Windows
@@ -820,8 +832,8 @@ def run(cfg, source, target):
     try:
         check_schema_version(src, dst, cfg["expected_schema_version"], cfg["allow_schema_mismatch"])
 
-        src_dirs = get_directories(src, "source DB (B)" if LANG == "en" else "Quell-DB (B)")
-        dst_dirs = get_directories(dst, "target DB (A)" if LANG == "en" else "Ziel-DB (A)")
+        src_dirs = get_directories(src, t("label_source_db"))
+        dst_dirs = get_directories(dst, t("label_target_db"))
         log(t("source_dirs", dirs=src_dirs))
         log(t("target_dirs", dirs=dst_dirs))
 

@@ -456,7 +456,7 @@ def test_dry_run_reports_missing_files(dst_env, src_db, tmp_path):
 def test_version():
     r = run_tool("--version", skip_mixxx_check=False)
     assert r.returncode == 0
-    assert "mixxx-migrator 1.0.0" in r.stdout
+    assert "mixxx-migrator 1.0.1" in r.stdout
 
 
 def test_help_localized():
