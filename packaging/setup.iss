@@ -36,5 +36,4 @@ Source: "{#SourcePath}build\dist\{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreve
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; WorkingDir: "{app}"
 
 [Run]
-Filename: "{app}\{#MyAppExe}"; Parameters: "--help"; WorkingDir: "{app}"
-Description: "Show --help in a console window"; Flags: postinstall skipifsilent nowait
+Filename: "{app}\{#MyAppExe}"; Parameters: "--help"; WorkingDir: "{app}"; Description: "Show --help in a console window"; Flags: postinstall skipifsilent nowait
