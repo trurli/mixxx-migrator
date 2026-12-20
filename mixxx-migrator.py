@@ -77,7 +77,7 @@ MESSAGES = {
         "description": "Sync a Mixxx database from machine B path-corrected onto machine A.",
         "help_config": "TOML config file (default: search ./mixxx-migrator.toml, then the user config dir)",
         "help_lang": "Language for messages: en, de or fr (default: from LANG/LC_* env, else en)",
-        "help_settings_dir": "Mixxx settings folder on this machine (default: ~/.mixxx on Linux, ~/Library/Application Support/Mixxx on macOS, %%APPDATA%%\\Mixxx on Windows)",
+        "help_settings_dir": "Mixxx settings folder on this machine (default: ~/.mixxx on Linux, ~/Library/Application Support/Mixxx on macOS, %%LOCALAPPDATA%%\\Mixxx on Windows)",
         "help_db_filename": "Database file name in the settings folder (default: mixxxdb.sqlite)",
         "help_source_db": "Path to the database from machine B (required unless set in config)",
         "help_keep_backups": "Number of backups to keep (default: 5)",
@@ -150,7 +150,7 @@ MESSAGES = {
         "description": "Mixxx-Datenbank von Rechner B pfad-korrigiert auf Rechner A einspielen.",
         "help_config": "TOML-Config-Datei (Default: suche ./mixxx-migrator.toml, dann das Nutzer-Config-Verzeichnis)",
         "help_lang": "Sprache für Meldungen: en, de oder fr (Default: aus LANG/LC_*-Env, sonst en)",
-        "help_settings_dir": "Mixxx-Settings-Ordner auf diesem Rechner (Default: ~/.mixxx unter Linux, ~/Library/Application Support/Mixxx unter macOS, %%APPDATA%%\\Mixxx unter Windows)",
+        "help_settings_dir": "Mixxx-Settings-Ordner auf diesem Rechner (Default: ~/.mixxx unter Linux, ~/Library/Application Support/Mixxx unter macOS, %%LOCALAPPDATA%%\\Mixxx unter Windows)",
         "help_db_filename": "Dateiname der Datenbank im Settings-Ordner (Default: mixxxdb.sqlite)",
         "help_source_db": "Pfad zur Datenbank von Rechner B (Pflicht, falls nicht in der Config gesetzt)",
         "help_keep_backups": "Anzahl der Backups, die aufgehoben werden (Default: 5)",
@@ -223,7 +223,7 @@ MESSAGES = {
         "description": "Synchroniser une base de données Mixxx de la machine B, avec correction des chemins, sur la machine A.",
         "help_config": "Fichier de config TOML (défaut : chercher ./mixxx-migrator.toml, puis le répertoire de config utilisateur)",
         "help_lang": "Langue des messages : en, de ou fr (défaut : depuis LANG/LC_* env, sinon en)",
-        "help_settings_dir": "Dossier des réglages Mixxx sur cette machine (défaut : ~/.mixxx sous Linux, ~/Library/Application Support/Mixxx sous macOS, %%APPDATA%%\\\\Mixxx sous Windows)",
+        "help_settings_dir": "Dossier des réglages Mixxx sur cette machine (défaut : ~/.mixxx sous Linux, ~/Library/Application Support/Mixxx sous macOS, %%LOCALAPPDATA%%\\\\Mixxx sous Windows)",
         "help_db_filename": "Nom du fichier de la base de données dans le dossier des réglages (défaut : mixxxdb.sqlite)",
         "help_source_db": "Chemin vers la base de données de la machine B (obligatoire si non défini dans la config)",
         "help_keep_backups": "Nombre de sauvegardes à conserver (défaut : 5)",
@@ -327,8 +327,8 @@ def default_settings_dir(os_name=None, platform=None):
     os_name = os_name or os.name
     platform = platform or sys.platform
     if os_name == "nt":
-        appdata = os.environ.get("APPDATA")
-        base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+        local_appdata = os.environ.get("LOCALAPPDATA")
+        base = Path(local_appdata) if local_appdata else Path.home() / "AppData" / "Local"
         return str(base / "Mixxx")
     if platform == "darwin":
         return "~/Library/Application Support/Mixxx"
