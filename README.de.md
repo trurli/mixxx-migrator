@@ -19,7 +19,7 @@ Lokalisiert auf **Englisch, Deutsch und Französisch**: per `--lang en|de|fr`,
 Config-Schlüssel `language` oder die Umgebungsvariable `LANG`/`LC_MESSAGES`/`LC_ALL`.
 
 Der Default für `settings_dir` ist plattformabhängig: `~/.mixxx` unter Linux,
-`~/Library/Application Support/Mixxx` unter macOS, `%APPDATA%\Mixxx` unter Windows.
+`~/Library/Application Support/Mixxx` unter macOS, `%LOCALAPPDATA%\Mixxx` unter Windows.
 
 ## Beispiel
 
