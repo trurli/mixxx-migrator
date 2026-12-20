@@ -37,19 +37,23 @@ one of the config search paths.
 
 **Mixxx must not be running while this tool runs** — Mixxx overwrites the
 database on exit and would undo the sync. By default the tool checks whether a
-process named `mixxx` is running and aborts with exit code 6
-(`check_mixxx_running = false` or `--no-check-mixxx-running` disables the check).
+process named `mixxx` is running and aborts with exit code 6 (`--force` skips
+the check).
 
 ## Workflow
 
-1. Check whether a `mixxx` process is running (default on, exit code 6 if yes).
-2. The target DB `<settings_dir>/<db_filename>` on A is opened read-only; the
+1. **mtime check** (default on, exit code 8): the file to be overwritten must
+   not be newer than the incoming file, otherwise it contains unsynced changes.
+   Forward: the local DB must not be newer than `--source-db`. Reverse: the
+   central file must not be newer than the local DB.
+2. Check whether a `mixxx` process is running (default on, exit code 6 if yes).
+3. The target DB `<settings_dir>/<db_filename>` on A is opened read-only; the
    correct target paths (`SELECT directory FROM directories`) and the schema
    version are read from it.
-3. The source DB (B) is opened read-only; schema version and source directories
+4. The source DB (B) is opened read-only; schema version and source directories
    are read. **If the schema versions (`mixxx.schema.version`) do not match,
    the tool aborts (exit code 5).**
-4. The path mapping source -> target is computed (auto-detect or explicit
+5. The path mapping source -> target is computed (auto-detect or explicit
    `path_map`).
 5. A consistent working copy of the source DB is created; inside one
    transaction the following are rewritten:
@@ -64,10 +68,9 @@ process named `mixxx` is running and aborts with exit code 6
    Afterwards `PRAGMA integrity_check` (must be `ok`) and a comparison of
    `PRAGMA foreign_key_check` before/after the rewrite (must not introduce new
    violations).
-6. **File existence check** (default on, exit code 7 if files are missing): every
-   rewritten `track_locations.location` is checked against the local filesystem —
-   the music must already be synced (e.g. via Syncthing). `--allow-missing-files`
-   downgrades this to a warning; `--no-check-files-exist` disables it.
+6. **File existence check** (default on, exit code 7 if files are missing; forward
+   mode only): every rewritten `track_locations.location` is checked against the
+   local filesystem — the music must already be synced (e.g. via Syncthing).
 7. A backup of the existing target DB is written to
    `<settings_dir>/backups/<db_filename>.<UTC timestamp>.bak`; the oldest
    backups are deleted until only `keep_backups` remain.
@@ -75,6 +78,28 @@ process named `mixxx` is running and aborts with exit code 6
 
 The file sync of the music and the DB from B to A (e.g. Syncthing) is **not**
 part of this tool.
+
+## Safety checks and --force
+
+By default the tool aborts on the first failed safety check:
+
+| Check | Exit code | Skipped by `--force` |
+|---|---|---|
+| mtime: file to be overwritten must not be newer than the incoming file | 8 | yes |
+| schema versions of source and target must match | 5 | yes |
+| no `mixxx` process may be running | 6 | yes |
+| all rewritten track files must exist locally (forward mode only) | 7 | yes |
+
+`--force` (config: `force = true`) skips all four checks. Structural errors
+(missing files, ambiguous path mapping, lock, `integrity_check`, FK regression)
+are never bypassed, and neither is the explicit pin `expected_schema_version`.
+The mtime check is always on and can only be skipped with `--force`; it relies
+on the sync tool preserving modification times (Syncthing does, Dropbox not
+reliably) and on synchronized machine clocks.
+
+Since 2.0.0 the individual check switches (`--allow-schema-mismatch`,
+`--no-check-mixxx-running`, `--no-check-files-exist`, `--allow-missing-files`
+and their config keys) no longer exist — use `--force`.
 
 ## Reverse sync: central database in a synced folder
 
@@ -134,11 +159,8 @@ See `mixxx-migrator.example.toml` for all options:
 | `keep_backups` | `5` | number of backups to keep |
 | `dry_run` | `false` | only show, write nothing |
 | `reverse` | `false` | copy the local DB over the central `--source-db` file, backup next to it (paths are adjusted at the next forward sync) |
-| `expected_schema_version` | – | required schema version of both DBs |
-| `allow_schema_mismatch` | `false` | continue despite schema mismatch |
-| `check_mixxx_running` | `true` | abort if a `mixxx` process is running |
-| `check_files_exist` | `true` | abort if rewritten track files do not exist locally |
-| `allow_missing_files` | `false` | only warn when track files are missing |
+| `expected_schema_version` | – | required schema version of both DBs (not bypassed by `force`) |
+| `force` | `false` | skip all safety checks (mtime, schema mismatch, file existence, mixxx running) |
 | `path_map` | `{}` | explicit prefix mappings `"<old>" = "<new>"`, longest prefix wins |
 
 ### Automatic mapping
@@ -159,6 +181,7 @@ both sides and no `path_map`, the tool aborts with exit code 3.
 | 5 | schema version mismatch |
 | 6 | Mixxx is still running (check enabled) |
 | 7 | track files missing locally (existence check enabled) |
+| 8 | target file is newer than the source file (mtime check) |
 
 ## Tests
 

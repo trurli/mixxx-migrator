@@ -28,6 +28,10 @@ folder), with a backup next to that file. No paths are rewritten in reverse
 mode - they are adjusted again by the next forward sync on the receiving
 machine.
 
+Safety checks (mtime of source vs target, schema version, running mixxx
+process, track file existence) abort the sync, each with its own exit code;
+--force skips them all.
+
 Standard library only. Mixxx must not be running while this tool runs.
 
 Localized in English, German and French: --lang en|de|fr, config key `language`,
@@ -42,7 +46,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "2.0.0"
 
 EXIT_OK = 0
 EXIT_CONFIG = 2      # config/path errors, missing files
@@ -51,6 +55,7 @@ EXIT_DB = 4          # database errors (schema missing, integrity_check, ...)
 EXIT_SCHEMA = 5      # schema version mismatch
 EXIT_MIXXX_RUNNING = 6  # a mixxx process is still running
 EXIT_FILES_MISSING = 7  # track files do not exist on this machine
+EXIT_MTIME = 8          # the file to be overwritten is newer than the incoming file
 
 DEFAULTS = {
     "language": "auto",  # "auto" = from LANG/LC_* env, or "en"/"de"/"fr"
@@ -61,11 +66,8 @@ DEFAULTS = {
     "path_map": {},
     "dry_run": False,
     "reverse": False,
+    "force": False,       # skip all safety checks (mtime, schema, files, mixxx running)
     "expected_schema_version": None,
-    "allow_schema_mismatch": False,
-    "check_mixxx_running": True,
-    "check_files_exist": True,
-    "allow_missing_files": False,
 }
 
 MESSAGES = {
@@ -81,12 +83,7 @@ MESSAGES = {
         "help_no_dry_run": "Reset dry-run from the config",
         "help_path_map": "Explicit prefix mapping ALT=NEW, repeatable. Overrides path_map from config.",
         "help_expected_schema_version": "If set: both DBs must match exactly this mixxx.schema.version",
-        "help_allow_schema_mismatch": "Continue despite different schema versions of source and target",
-        "help_check_mixxx_running": "Check whether a mixxx process is running (default: on)",
-        "help_no_check_mixxx_running": "Do not check for a running mixxx process (Mixxx must not be running!)",
-        "help_check_files_exist": "After the rewrite, check that all track_locations files exist on this machine (default: on)",
-        "help_no_check_files_exist": "Do not check whether the track files exist",
-        "help_allow_missing_files": "Only warn (do not abort) when track files are missing",
+        "help_force": "Skip all safety checks: mtime comparison, schema version mismatch, file existence and the running-mixxx check",
         "help_reverse": "Reverse mode: copy the local database (settings_dir) over the central database (--source-db), with backup. Paths are adjusted again at the next forward sync on the receiving machine",
         "help_no_reverse": "Reset reverse mode from the config",
         "help_verbose": "Debug output",
@@ -104,7 +101,7 @@ MESSAGES = {
         "schema_version_missing": "{label}: entry 'mixxx.schema.version' is missing in settings",
         "schema_version_not_numeric": "{label}: schema.version is not a number: {version!r}",
         "schema_expected_mismatch": "Schema version does not match the required {expected} (source = {src}, target = {dst})",
-        "schema_mismatch": "Schema mismatch: source DB (B) has version {src}, target DB (A) has version {dst}. Aborting. Bring Mixxx on both machines to the same version, or set --allow-schema-mismatch.",
+        "schema_mismatch": "Schema mismatch: source DB (B) has version {src}, target DB (A) has version {dst}. Aborting. Bring Mixxx on both machines to the same version, or use --force.",
         "directories_read_failed": "{label}: cannot read directories table: {exc}",
         "no_path_map_match": "No path_map entry matches source directory {src!r}. Please extend path_map.",
         "mapping_ambiguous": "Mapping not unique: {n_src} source directories {src_dirs} and {n_dst} target directories {dst_dirs}. Please configure an explicit path_map.",
@@ -116,7 +113,7 @@ MESSAGES = {
         "target_db_not_found": "Target database not found: {target}. It is required to read the correct target paths (directories).",
         "local_db_not_found": "Local database not found: {path}. It is required as the source in reverse mode.",
         "central_db_not_found": "Central database not found: {path}. It is the target in reverse mode (--source-db).",
-        "mixxx_running": "Mixxx is still running (PID {pids}). Mixxx overwrites the database on exit - please quit Mixxx first, or set --no-check-mixxx-running.",
+        "mixxx_running": "Mixxx is still running (PID {pids}). Mixxx overwrites the database on exit - please quit Mixxx first (or use --force to skip this check).",
         "mixxx_check_ok": "Mixxx is not running - check passed.",
         "schema_versions": "Schema version: source (B) = {src}, target (A) = {dst}",
         "schema_versions_reverse": "Schema version: local DB = {src}, central DB = {dst}",
@@ -127,8 +124,9 @@ MESSAGES = {
         "dry_run_nothing": "Dry-Run: nothing written, no backup created.",
         "dry_run_files_missing": "Dry-Run: {missing} of {total} mapped track files do not exist on this machine yet.",
         "files_checked": "Checked {total} track_locations against the filesystem: all exist.",
-        "files_missing": "{n} of {total} track_locations do not exist on this machine (e.g. {first}). Aborting - finish the file sync first, or set --allow-missing-files.",
-        "files_missing_warn": "WARNING: {n} of {total} track_locations do not exist on this machine (e.g. {first}).",
+        "files_missing": "{n} of {total} track_locations do not exist on this machine (e.g. {first}). Aborting - finish the file sync first (or use --force to skip this check).",
+        "mtime_check_failed": "{dst_label} ({dst}) is newer than {src_label} ({src}) (mtime {dst_mtime} > {src_mtime}) - the sync would overwrite newer data. Aborting; use --force to skip this check.",
+        "mtime_check_ok": "mtime check passed: {src} -> {dst}",
         "rewritten": "Rewritten: {n_dirs} directories, {n_tracks} track_locations, {n_hashes} LibraryHashes: {old} -> {new}",
         "rewritten_other": "  also rewritten: {items}",
         "backup_deleted": "Old backup deleted: {name}",
@@ -156,12 +154,7 @@ MESSAGES = {
         "help_no_dry_run": "Dry-Run aus der Config zurücksetzen",
         "help_path_map": "Explizites Prefix-Mapping ALT=NEU, wiederholbar. Überschreibt path_map aus der Config.",
         "help_expected_schema_version": "Wenn gesetzt: beide DBs müssen genau dieser mixxx.schema.version entsprechen",
-        "help_allow_schema_mismatch": "Trotz unterschiedlicher schema.version zwischen Quelle und Ziel fortfahren",
-        "help_check_mixxx_running": "Prüfen, ob ein mixxx-Prozess läuft (Default: an)",
-        "help_no_check_mixxx_running": "Nicht prüfen, ob ein mixxx-Prozess läuft (Mixxx darf nicht laufen!)",
-        "help_check_files_exist": "Nach dem Umbau prüfen, ob alle track_locations-Dateien auf diesem Rechner existieren (Default: an)",
-        "help_no_check_files_exist": "Nicht prüfen, ob die Track-Dateien existieren",
-        "help_allow_missing_files": "Bei fehlenden Track-Dateien nur warnen (nicht abbrechen)",
+        "help_force": "Alle Sicherheitsprüfungen überspringen: mtime-Vergleich, Schema-Versions-Mismatch, Datei-Existenz und die Mixxx-läuft-Prüfung",
         "help_reverse": "Reverse-Modus: die lokale Datenbank (settings_dir) wird mit Backup über die zentrale Datenbank (--source-db) kopiert. Die Pfade werden beim nächsten Vorwärts-Sync auf dem empfangenden Rechner wieder angepasst",
         "help_no_reverse": "Reverse-Modus aus der Config zurücksetzen",
         "help_verbose": "Debug-Ausgaben",
@@ -179,7 +172,7 @@ MESSAGES = {
         "schema_version_missing": "{label}: Eintrag 'mixxx.schema.version' fehlt in settings",
         "schema_version_not_numeric": "{label}: schema.version ist keine Zahl: {version!r}",
         "schema_expected_mismatch": "Schema-Version entspricht nicht dem Sollwert {expected} (Quelle = {src}, Ziel = {dst})",
-        "schema_mismatch": "Schema-Mismatch: Quell-DB (B) hat Version {src}, Ziel-DB (A) hat Version {dst}. Abbruch. Bitte Mixxx auf beiden Rechnern auf dieselbe Version bringen, oder --allow-schema-mismatch setzen.",
+        "schema_mismatch": "Schema-Mismatch: Quell-DB (B) hat Version {src}, Ziel-DB (A) hat Version {dst}. Abbruch. Bitte Mixxx auf beiden Rechnern auf dieselbe Version bringen, oder --force verwenden.",
         "directories_read_failed": "{label}: Kann directories-Tabelle nicht lesen: {exc}",
         "no_path_map_match": "Kein path_map-Eintrag matcht Quell-Directory {src!r}. Bitte path_map erweitern.",
         "mapping_ambiguous": "Mapping nicht eindeutig: {n_src} Quell-Directories {src_dirs} und {n_dst} Ziel-Directories {dst_dirs}. Bitte explizites path_map konfigurieren.",
@@ -191,7 +184,7 @@ MESSAGES = {
         "target_db_not_found": "Ziel-Datenbank nicht gefunden: {target}. Sie wird benötigt, um die korrekten Ziel-Pfade (directories) zu lesen.",
         "local_db_not_found": "Lokale Datenbank nicht gefunden: {path}. Sie wird im Reverse-Modus als Quelle benötigt.",
         "central_db_not_found": "Zentrale Datenbank nicht gefunden: {path}. Sie ist im Reverse-Modus das Ziel (--source-db).",
-        "mixxx_running": "Mixxx läuft noch (PID {pids}). Mixxx überschreibt die Datenbank beim Beenden - bitte Mixxx zuerst beenden, oder --no-check-mixxx-running setzen.",
+        "mixxx_running": "Mixxx läuft noch (PID {pids}). Mixxx überschreibt die Datenbank beim Beenden - bitte Mixxx zuerst beenden (oder --force zum Überspringen).",
         "mixxx_check_ok": "Mixxx läuft nicht - Prüfung bestanden.",
         "schema_versions": "Schema-Version: Quelle (B) = {src}, Ziel (A) = {dst}",
         "schema_versions_reverse": "Schema-Version: lokale DB = {src}, zentrale DB = {dst}",
@@ -202,8 +195,9 @@ MESSAGES = {
         "dry_run_nothing": "Dry-Run: nichts geschrieben, kein Backup angelegt.",
         "dry_run_files_missing": "Dry-Run: {missing} von {total} gemappten Track-Dateien existieren auf diesem Rechner noch nicht.",
         "files_checked": "{total} track_locations gegen das Dateisystem geprüft: alle existieren.",
-        "files_missing": "{n} von {total} track_locations existieren nicht auf diesem Rechner (z. B. {first}). Abbruch - zuerst Datei-Sync abschließen, oder --allow-missing-files setzen.",
-        "files_missing_warn": "WARNUNG: {n} von {total} track_locations existieren nicht auf diesem Rechner (z. B. {first}).",
+        "files_missing": "{n} von {total} track_locations existieren nicht auf diesem Rechner (z. B. {first}). Abbruch - zuerst Datei-Sync abschließen (oder --force zum Überspringen).",
+        "mtime_check_failed": "{dst_label} ({dst}) ist neuer als {src_label} ({src}) (mtime {dst_mtime} > {src_mtime}) - der Sync würde neuere Daten überschreiben. Abbruch; mit --force lässt sich diese Prüfung überspringen.",
+        "mtime_check_ok": "mtime-Prüfung bestanden: {src} -> {dst}",
         "rewritten": "Umgeschrieben: {n_dirs} directories, {n_tracks} track_locations, {n_hashes} LibraryHashes: {old} -> {new}",
         "rewritten_other": "  ebenfalls umgeschrieben: {items}",
         "backup_deleted": "Altes Backup gelöscht: {name}",
@@ -231,12 +225,7 @@ MESSAGES = {
         "help_no_dry_run": "Réinitialiser le dry-run depuis la config",
         "help_path_map": "Mapping de préfixe explicite ANCIEN=NOUVEAU, répétable. Écrase path_map de la config.",
         "help_expected_schema_version": "Si défini : les deux BD doivent correspondre exactement à cette mixxx.schema.version",
-        "help_allow_schema_mismatch": "Continuer malgré des schema.version différentes entre la source et la cible",
-        "help_check_mixxx_running": "Vérifier si un processus mixxx est en cours d'exécution (défaut : oui)",
-        "help_no_check_mixxx_running": "Ne pas vérifier si un processus mixxx est en cours (Mixxx ne doit pas être lancé !)",
-        "help_check_files_exist": "Après la réécriture, vérifier que tous les fichiers track_locations existent sur cette machine (défaut : oui)",
-        "help_no_check_files_exist": "Ne pas vérifier si les fichiers de morceaux existent",
-        "help_allow_missing_files": "En cas de fichiers de morceaux manquants, simplement avertir (ne pas interrompre)",
+        "help_force": "Ignorer toutes les vérifications de sécurité : comparaison mtime, écart de version de schéma, existence des fichiers et vérification du processus mixxx en cours",
         "help_reverse": "Mode reverse : la base locale (settings_dir) est copiée (avec sauvegarde) par-dessus la base centrale (--source-db). Les chemins seront corrigés au prochain sync forward sur la machine réceptrice",
         "help_no_reverse": "Réinitialiser le mode reverse depuis la config",
         "help_verbose": "Sorties de debug",
@@ -254,7 +243,7 @@ MESSAGES = {
         "schema_version_missing": "{label} : l'entrée 'mixxx.schema.version' manque dans settings",
         "schema_version_not_numeric": "{label} : schema.version n'est pas un nombre : {version!r}",
         "schema_expected_mismatch": "La version de schéma ne correspond pas à la valeur exigée {expected} (source = {src}, cible = {dst})",
-        "schema_mismatch": "Incompatibilité de schéma : la BD source (B) a la version {src}, la BD cible (A) la version {dst}. Abandon. Veuillez mettre Mixxx à la même version sur les deux machines, ou définir --allow-schema-mismatch.",
+        "schema_mismatch": "Incompatibilité de schéma : la BD source (B) a la version {src}, la BD cible (A) la version {dst}. Abandon. Veuillez mettre Mixxx à la même version sur les deux machines, ou utiliser --force.",
         "directories_read_failed": "{label} : impossible de lire la table directories : {exc}",
         "no_path_map_match": "Aucune entrée path_map ne correspond au répertoire source {src!r}. Veuillez étendre path_map.",
         "mapping_ambiguous": "Mapping non unique : {n_src} répertoires source {src_dirs} et {n_dst} répertoires cible {dst_dirs}. Veuillez configurer un path_map explicite.",
@@ -266,7 +255,7 @@ MESSAGES = {
         "target_db_not_found": "Base de données cible introuvable : {target}. Elle est nécessaire pour lire les bons chemins cibles (directories).",
         "local_db_not_found": "Base locale introuvable : {path}. Elle est requise comme source en mode reverse.",
         "central_db_not_found": "Base centrale introuvable : {path}. C'est la cible en mode reverse (--source-db).",
-        "mixxx_running": "Mixxx est encore en cours d'exécution (PID {pids}). Mixxx écrase la base de données en quittant - veuillez d'abord quitter Mixxx, ou définir --no-check-mixxx-running.",
+        "mixxx_running": "Mixxx est encore en cours d'exécution (PID {pids}). Mixxx écrase la base de données en quittant - veuillez d'abord quitter Mixxx (ou --force pour ignorer).",
         "mixxx_check_ok": "Mixxx n'est pas en cours d'exécution - vérification réussie.",
         "schema_versions": "Version de schéma : source (B) = {src}, cible (A) = {dst}",
         "schema_versions_reverse": "Version de schéma : BD locale = {src}, BD centrale = {dst}",
@@ -277,8 +266,9 @@ MESSAGES = {
         "dry_run_nothing": "Dry-Run : rien d'écrit, aucune sauvegarde créée.",
         "dry_run_files_missing": "Dry-Run : {missing} fichiers de morceaux mappés sur {total} n'existent pas encore sur cette machine.",
         "files_checked": "{total} track_locations vérifiés par rapport au système de fichiers : tous existent.",
-        "files_missing": "{n} track_locations sur {total} n'existent pas sur cette machine (p. ex. {first}). Abandon - terminez d'abord la synchro des fichiers, ou définissez --allow-missing-files.",
-        "files_missing_warn": "AVERTISSEMENT : {n} track_locations sur {total} n'existent pas sur cette machine (p. ex. {first}).",
+        "files_missing": "{n} track_locations sur {total} n'existent pas sur cette machine (p. ex. {first}). Abandon - terminez d'abord la synchro des fichiers (ou --force pour ignorer).",
+        "mtime_check_failed": "{dst_label} ({dst}) est plus récent que {src_label} ({src}) (mtime {dst_mtime} > {src_mtime}) - le sync écraserait des données plus récentes. Abandon ; utilisez --force pour ignorer cette vérification.",
+        "mtime_check_ok": "Vérification mtime réussie : {src} -> {dst}",
         "rewritten": "Réécrit : {n_dirs} directories, {n_tracks} track_locations, {n_hashes} LibraryHashes : {old} -> {new}",
         "rewritten_other": "  également réécrit : {items}",
         "backup_deleted": "Ancienne sauvegarde supprimée : {name}",
@@ -421,18 +411,7 @@ def parse_args(argv):
     p.add_argument("--no-dry-run", dest="dry_run", action="store_false", default=None, help=t("help_no_dry_run"))
     p.add_argument("--path-map", action="append", default=None, metavar="ALT=NEW", help=t("help_path_map"))
     p.add_argument("--expected-schema-version", type=int, default=None, help=t("help_expected_schema_version"))
-    p.add_argument("--allow-schema-mismatch", action="store_true", default=None,
-                   help=t("help_allow_schema_mismatch"))
-    p.add_argument("--check-mixxx-running", dest="check_mixxx_running", action="store_true", default=None,
-                   help=t("help_check_mixxx_running"))
-    p.add_argument("--no-check-mixxx-running", dest="check_mixxx_running", action="store_false", default=None,
-                   help=t("help_no_check_mixxx_running"))
-    p.add_argument("--check-files-exist", dest="check_files_exist", action="store_true", default=None,
-                   help=t("help_check_files_exist"))
-    p.add_argument("--no-check-files-exist", dest="check_files_exist", action="store_false", default=None,
-                   help=t("help_no_check_files_exist"))
-    p.add_argument("--allow-missing-files", action="store_true", default=None,
-                   help=t("help_allow_missing_files"))
+    p.add_argument("--force", action="store_true", default=None, help=t("help_force"))
     p.add_argument("--reverse", dest="reverse", action="store_true", default=None,
                    help=t("help_reverse"))
     p.add_argument("--no-reverse", dest="reverse", action="store_false", default=None,
@@ -452,8 +431,7 @@ def merge_config(args):
     cfg.update({k: v for k, v in file_cfg.items() if k in cfg})
     # CLI overrides config; None means "not set"
     for key in ("settings_dir", "db_filename", "source_db", "keep_backups", "dry_run",
-                "reverse", "expected_schema_version", "allow_schema_mismatch",
-                "check_mixxx_running", "check_files_exist", "allow_missing_files"):
+                "reverse", "force", "expected_schema_version"):
         val = getattr(args, key)
         if val is not None:
             cfg[key] = val
@@ -789,7 +767,7 @@ def check_mixxx_not_running():
         raise SyncError(t("mixxx_running", pids=", ".join(map(str, sorted(pids)))), EXIT_MIXXX_RUNNING)
 
 
-def check_track_files(conn, allow_missing):
+def check_track_files(conn):
     """Checks that every track_locations.location exists on the local filesystem."""
     rows = conn.execute("SELECT location FROM track_locations").fetchall()
     total = len(rows)
@@ -797,13 +775,24 @@ def check_track_files(conn, allow_missing):
     if not missing:
         log(t("files_checked", total=total))
         return
-    if allow_missing:
-        log(t("files_missing_warn", n=len(missing), total=total, first=missing[0]))
-    else:
+    raise SyncError(
+        t("files_missing", n=len(missing), total=total, first=missing[0]),
+        EXIT_FILES_MISSING,
+    )
+
+
+def check_mtime(source, target, label_src, label_dst):
+    """Aborts (exit 8) if the file to be overwritten is newer than the incoming
+    file - it would then contain unsynced changes that the sync would destroy."""
+    src_mtime = source.stat().st_mtime_ns
+    dst_mtime = target.stat().st_mtime_ns
+    if dst_mtime > src_mtime:
         raise SyncError(
-            t("files_missing", n=len(missing), total=total, first=missing[0]),
-            EXIT_FILES_MISSING,
+            t("mtime_check_failed", src=source, dst=target, src_label=label_src,
+              dst_label=label_dst, src_mtime=src_mtime, dst_mtime=dst_mtime),
+            EXIT_MTIME,
         )
+    debug(t("mtime_check_ok", src=source, dst=target))
 
 
 def count_missing_after_mapping(conn, mapping):
@@ -930,15 +919,17 @@ def run(cfg, source, target):
     else:
         label_src, label_dst = t("label_source_db"), t("label_target_db")
 
-    if cfg["check_mixxx_running"]:
+    if not cfg["force"]:
         check_mixxx_not_running()
         debug(t("mixxx_check_ok"))
 
     src = connect_ro(source)
     dst = connect_ro(target)
     try:
+        if not cfg["force"]:
+            check_mtime(source, target, label_src, label_dst)
         check_schema_version(src, dst, cfg["expected_schema_version"],
-                             cfg["allow_schema_mismatch"], label_src, label_dst, reverse)
+                             cfg["force"], label_src, label_dst, reverse)
         if reverse:
             return run_reverse(cfg, src, source, target)
 
@@ -968,7 +959,7 @@ def run(cfg, source, target):
                         "SELECT COUNT(*) FROM LibraryHashes WHERE directory_path = ?", (old,)
                     ).fetchone()[0]
                 log(t("dry_run_counts", n=n, n_hashes=n_hashes, old=old, new=mapping[old]))
-            if cfg["check_files_exist"]:
+            if not cfg["force"]:
                 total, missing = count_missing_after_mapping(src, mapping)
                 if missing:
                     log(t("dry_run_files_missing", missing=missing, total=total))
@@ -986,8 +977,8 @@ def run(cfg, source, target):
             fk_after = count_fk_violations(work)
             if fk_after > fk_before:
                 raise SyncError(t("fk_regression", before=fk_before, after=fk_after), EXIT_DB)
-            if cfg["check_files_exist"]:
-                check_track_files(work, cfg["allow_missing_files"])
+            if not cfg["force"]:
+                check_track_files(work)
             work.commit()
         finally:
             work.close()

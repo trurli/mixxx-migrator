@@ -39,18 +39,22 @@ Prüfungen, ...) siehe Konfiguration unten, oder kopiere
 **Mixxx darf während des Laufs nicht laufen** — Mixxx überschreibt die Datenbank
 beim Beenden und würde das Ergebnis des Syncs zunichtemachen. Defaultmäßig prüft
 das Tool, ob ein Prozess namens `mixxx` läuft, und bricht mit Exit-Code 6 ab
-(`check_mixxx_running = false` bzw. `--no-check-mixxx-running` deaktiviert die Prüfung).
+(`--force` überspringt die Prüfung).
 
 ## Ablauf
 
-1. Prüfung, ob ein `mixxx`-Prozess läuft (default an, Exit-Code 6 falls ja).
-2. Ziel-DB `<settings_dir>/<db_filename>` auf A wird read-only geöffnet; daraus
+1. **mtime-Prüfung** (default an, Exit-Code 8): Die zu überschreibende Datei darf
+   nicht neuer sein als die hereinkommende, sonst enthält sie nicht synchronisierte
+   Änderungen. Vorwärts: lokale DB nicht neuer als `--source-db`. Reverse: zentrale
+   Datei nicht neuer als die lokale DB.
+2. Prüfung, ob ein `mixxx`-Prozess läuft (default an, Exit-Code 6 falls ja).
+3. Ziel-DB `<settings_dir>/<db_filename>` auf A wird read-only geöffnet; daraus
    werden die korrekten Ziel-Pfade (`SELECT directory FROM directories`) und die
    Schema-Version gelesen.
-3. Quell-DB (B) wird read-only geöffnet; Schema-Version und Quell-Directories werden
+4. Quell-DB (B) wird read-only geöffnet; Schema-Version und Quell-Directories werden
    gelesen. ** Stimmen die Schema-Versionen (`mixxx.schema.version`) nicht überein,
    bricht das Tool ab (Exit-Code 5).**
-4. Pfad-Mapping Quelle -> Ziel wird berechnet (Auto-Detect oder explizites `path_map`).
+5. Pfad-Mapping Quelle -> Ziel wird berechnet (Auto-Detect oder explizites `path_map`).
 5. Von der Quell-DB wird eine konsistente Arbeitskopie erstellt; darin werden in
    einer Transaktion umgeschrieben:
    - `directories.directory`
@@ -62,11 +66,10 @@ das Tool, ob ein Prozess namens `mixxx` läuft, und bricht mit Exit-Code 6 ab
      befüllt sind (`<altes Directory><sep><Rest>` -> `<neues Directory><sep><Rest>`)
    Danach `PRAGMA integrity_check` (muss `ok` sein) und Vergleich von
    `PRAGMA foreign_key_check` vor/nach dem Umbau (darf keine neuen Verstöße erzeugen).
-6. **Datei-Existenz-Prüfung** (default an, Exit-Code 7 bei fehlenden Dateien): jeder
-   umgeschriebene `track_locations.location` wird gegen das lokale Dateisystem geprüft —
-   die Musik muss zu diesem Zeitpunkt bereits synchronisiert sein (z. B. per Syncthing).
-   `--allow-missing-files` stuft das auf eine Warnung herab; `--no-check-files-exist`
-   deaktiviert die Prüfung.
+6. **Datei-Existenz-Prüfung** (default an, Exit-Code 7 bei fehlenden Dateien; nur
+   Vorwärts-Modus): jeder umgeschriebene `track_locations.location` wird gegen das
+   lokale Dateisystem geprüft — die Musik muss zu diesem Zeitpunkt bereits
+   synchronisiert sein (z. B. per Syncthing).
 7. Von der bestehenden Ziel-DB wird ein Backup nach
    `<settings_dir>/backups/<db_filename>.<UTC-Zeitstempel>.bak` gelegt; die ältesten
    Backups werden gelöscht, bis nur noch `keep_backups` übrig sind.
@@ -74,6 +77,29 @@ das Tool, ob ein Prozess namens `mixxx` läuft, und bricht mit Exit-Code 6 ab
 
 Der Datei-Sync der Musik und der DB von B nach A (z. B. Syncthing) ist **nicht**
 Teil dieses Tools.
+
+## Sicherheitsprüfungen und --force
+
+Defaultmäßig bricht das Tool bei der ersten fehlgeschlagenen Sicherheitsprüfung ab:
+
+| Prüfung | Exit-Code | Von `--force` übersprungen |
+|---|---|---|
+| mtime: zu überschreibende Datei darf nicht neuer sein als die hereinkommende | 8 | ja |
+| Schema-Versionen von Quelle und Ziel müssen übereinstimmen | 5 | ja |
+| kein `mixxx`-Prozess darf laufen | 6 | ja |
+| alle umgeschriebenen Track-Dateien müssen lokal existieren (nur Vorwärts-Modus) | 7 | ja |
+
+`--force` (Config: `force = true`) überspringt alle vier Prüfungen. Strukturelle
+Fehler (fehlende Dateien, uneindeutiges Pfad-Mapping, Lock, `integrity_check`,
+FK-Regression) werden nie aufgehoben, ebenso wenig der explizite Pin
+`expected_schema_version`. Die mtime-Prüfung ist immer an und lässt sich nur per
+`--force` überspringen; sie setzt voraus, dass das Sync-Tool die Modification
+Times erhält (Syncthing ja, Dropbox nicht zuverlässig) und dass die
+Rechner-Uhren synchron sind.
+
+Seit 2.0.0 gibt es die einzelnen Prüf-Schalter (`--allow-schema-mismatch`,
+`--no-check-mixxx-running`, `--no-check-files-exist`, `--allow-missing-files`
+und deren Config-Keys) nicht mehr — stattdessen `--force`.
 
 ## Reverse-Sync: zentrale Datenbank in einem synchronisierten Ordner
 
@@ -135,11 +161,8 @@ Siehe `mixxx-migrator.example.toml` für alle Optionen:
 | `keep_backups` | `5` | Anzahl aufgehobener Backups |
 | `dry_run` | `false` | nur anzeigen, nichts schreiben |
 | `reverse` | `false` | lokale DB mit Backup über die zentrale `--source-db`-Datei kopieren (Pfade werden beim nächsten Vorwärts-Sync angepasst) |
-| `expected_schema_version` | – | Soll-Schema-Version beider DBs |
-| `allow_schema_mismatch` | `false` | trotz Schema-Mismatch fortfahren |
-| `check_mixxx_running` | `true` | abbrechen, wenn ein `mixxx`-Prozess läuft |
-| `check_files_exist` | `true` | abbrechen, wenn umgeschriebene Track-Dateien lokal nicht existieren |
-| `allow_missing_files` | `false` | bei fehlenden Track-Dateien nur warnen |
+| `expected_schema_version` | – | Soll-Schema-Version beider DBs (wird von `force` nicht aufgehoben) |
+| `force` | `false` | alle Sicherheitsprüfungen überspringen (mtime, Schema-Mismatch, Datei-Existenz, Mixxx läuft) |
 | `path_map` | `{}` | explizite Prefix-Mappings `"<alt>" = "<neu>"`, längstes Präfix gewinnt |
 
 ### Automatisches Mapping
@@ -160,6 +183,7 @@ bricht das Tool mit Exit-Code 3 ab.
 | 5 | Schema-Versions-Mismatch |
 | 6 | Mixxx läuft noch (Prüfung aktiv) |
 | 7 | Track-Dateien fehlen lokal (Existenz-Prüfung aktiv) |
+| 8 | Zieldatei ist neuer als die Quelldatei (mtime-Prüfung) |
 
 ## Tests
 

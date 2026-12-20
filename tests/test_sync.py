@@ -18,6 +18,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -30,15 +31,13 @@ SRC_DIR_B = "/example/music"
 DST_DIR_A = "/home/test/Music"
 
 
-def run_tool(*args, skip_mixxx_check=True, file_check=False, lang="en", env=None, cwd=None):
-    """Führt das Tool aus. Default werden die Mixxx-Läuft-Prüfung und die
-    Datei-Existenz-Prüfung abgeschaltet und Englisch gesetzt, damit die Tests
-    unabhängig vom Systemzustand sind (file_check=True schaltet die Datei-Prüfung an)."""
+def run_tool(*args, force=True, lang="en", env=None, cwd=None):
+    """Führt das Tool aus. Default wird --force übergeben (alle Sicherheitsprüfungen
+    aus) und Englisch gesetzt, damit die Tests unabhängig vom Systemzustand sind;
+    force=False schaltet die Prüfungen ein."""
     cmd = [sys.executable, str(TOOL)]
-    if skip_mixxx_check:
-        cmd.append("--no-check-mixxx-running")
-    if not file_check:
-        cmd.append("--no-check-files-exist")
+    if force:
+        cmd.append("--force")
     if lang:
         cmd += ["--lang", lang]
     cmd += [str(a) for a in args]
@@ -61,6 +60,9 @@ def make_dst_db(path, directory=DST_DIR_A, schema_version="40"):
     conn.execute("INSERT INTO directories(directory) VALUES (?)", (directory,))
     conn.commit()
     conn.close()
+    # festes altes mtime, damit der mtime-Check (Ziel darf nicht neuer sein als
+    # Quelle) in den Tests nicht greift - Quelle ist eine frische Kopie des Example
+    os.utime(path, (1_700_000_000, 1_700_000_000))
 
 
 def add_second_directory(src_db, directory="/other/lib"):
@@ -135,7 +137,7 @@ def test_schema_mismatch_aborts(dst_env, src_db, tmp_path):
     settings, dst = dst_env
     make_dst_db(dst, schema_version="39")  # Ziel-DB auf anderem Schema-Stand
     before = dst.read_bytes()
-    r = run_tool("--source-db", src_db, "--settings-dir", settings)
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, force=False)
     assert r.returncode == 5
     assert "Schema mismatch" in r.stderr
     assert dst.read_bytes() == before
@@ -145,18 +147,17 @@ def test_schema_mismatch_aborts(dst_env, src_db, tmp_path):
 def test_expected_schema_version(dst_env, src_db):
     settings, dst = dst_env
     r = run_tool("--source-db", src_db, "--settings-dir", settings,
-                 "--expected-schema-version", "41")
+                 "--expected-schema-version", "41", force=False)
     assert r.returncode == 5
     r = run_tool("--source-db", src_db, "--settings-dir", settings,
-                 "--expected-schema-version", "40")
+                 "--expected-schema-version", "40", "--dry-run", force=False)
     assert r.returncode == 0, r.stderr
 
 
-def test_allow_schema_mismatch_flag(dst_env, src_db):
+def test_force_allows_schema_mismatch(dst_env, src_db):
     settings, dst = dst_env
     make_dst_db(dst, schema_version="39")
-    r = run_tool("--source-db", src_db, "--settings-dir", settings,
-                 "--allow-schema-mismatch")
+    r = run_tool("--source-db", src_db, "--settings-dir", settings)  # --force default
     assert r.returncode == 0, r.stderr
 
 
@@ -309,18 +310,16 @@ def fake_mixxx(tmp_path):
 def test_mixxx_running_aborts_by_default(dst_env, src_db, fake_mixxx):
     settings, dst = dst_env
     before = dst.read_bytes()
-    r = run_tool("--source-db", src_db, "--settings-dir", settings,
-                 skip_mixxx_check=False)  # Prüfung default an
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, force=False)
     assert r.returncode == 6
     assert "Mixxx is still running" in r.stderr
     assert dst.read_bytes() == before
     assert not (settings / "backups").exists()
 
 
-def test_mixxx_running_check_disabled(dst_env, src_db, fake_mixxx):
+def test_force_skips_mixxx_running_check(dst_env, src_db, fake_mixxx):
     settings, dst = dst_env
-    r = run_tool("--source-db", src_db, "--settings-dir", settings,
-                 "--no-check-mixxx-running", skip_mixxx_check=False)
+    r = run_tool("--force", "--source-db", src_db, "--settings-dir", settings, force=False)
     assert r.returncode == 0, r.stderr
     assert query(dst, "SELECT directory FROM directories") == [(DST_DIR_A,)]
 
@@ -340,7 +339,7 @@ def test_check_mixxx_not_running_unit(monkeypatch):
 def test_language_german_cli(dst_env, src_db):
     settings, dst = dst_env
     make_dst_db(dst, schema_version="39")
-    r = run_tool("--source-db", src_db, "--settings-dir", settings, lang="de")
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, lang="de", force=False)
     assert r.returncode == 5
     assert "Schema-Mismatch" in r.stderr
 
@@ -352,7 +351,7 @@ def test_language_german_from_env(dst_env, src_db):
     env["LANG"] = "de_DE.UTF-8"
     env.pop("LC_ALL", None)
     env.pop("LC_MESSAGES", None)
-    r = run_tool("--source-db", src_db, "--settings-dir", settings, lang=None, env=env)
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, lang=None, env=env, force=False)
     assert r.returncode == 5
     assert "Schema-Mismatch" in r.stderr
 
@@ -364,7 +363,7 @@ def test_language_english_from_env(dst_env, src_db):
     env["LANG"] = "en_US.UTF-8"
     env.pop("LC_ALL", None)
     env.pop("LC_MESSAGES", None)
-    r = run_tool("--source-db", src_db, "--settings-dir", settings, lang=None, env=env)
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, lang=None, env=env, force=False)
     assert r.returncode == 5
     assert "Schema mismatch" in r.stderr
 
@@ -372,7 +371,7 @@ def test_language_english_from_env(dst_env, src_db):
 def test_language_french_cli(dst_env, src_db):
     settings, dst = dst_env
     make_dst_db(dst, schema_version="39")
-    r = run_tool("--source-db", src_db, "--settings-dir", settings, lang="fr")
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, lang="fr", force=False)
     assert r.returncode == 5
     assert "Incompatibilité de schéma" in r.stderr
 
@@ -384,7 +383,7 @@ def test_language_french_from_env(dst_env, src_db):
     env["LANG"] = "fr_FR.UTF-8"
     env.pop("LC_ALL", None)
     env.pop("LC_MESSAGES", None)
-    r = run_tool("--source-db", src_db, "--settings-dir", settings, lang=None, env=env)
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, lang=None, env=env, force=False)
     assert r.returncode == 5
     assert "Incompatibilité de schéma" in r.stderr
 
@@ -405,7 +404,7 @@ def test_files_exist_ok(dst_env, src_db, tmp_path):
     music.mkdir()
     n = make_music_files(src_db, music)
     make_dst_db(dst, directory=str(music))
-    r = run_tool("--source-db", src_db, "--settings-dir", settings, file_check=True)
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, force=False)
     assert r.returncode == 0, r.stderr
     assert f"Checked {n} track_locations" in r.stdout
     assert query(dst, "SELECT directory FROM directories") == [(str(music),)]
@@ -421,24 +420,23 @@ def test_files_missing_aborts(dst_env, src_db, tmp_path):
     victim.unlink()
     make_dst_db(dst, directory=str(music))
     before = dst.read_bytes()
-    r = run_tool("--source-db", src_db, "--settings-dir", settings, file_check=True)
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, force=False)
     assert r.returncode == 7
     assert "do not exist" in r.stderr
     assert dst.read_bytes() == before
     assert not (settings / "backups").exists()
 
 
-def test_allow_missing_files(dst_env, src_db, tmp_path):
+def test_force_skips_missing_files(dst_env, src_db, tmp_path):
+    """Mit --force wird die Datei-Existenz-Prüfung komplett übersprungen."""
     settings, dst = dst_env
     music = tmp_path / "music"
     music.mkdir()
     make_music_files(src_db, music)
     next(music.iterdir()).unlink()
     make_dst_db(dst, directory=str(music))
-    r = run_tool("--source-db", src_db, "--settings-dir", settings,
-                 "--allow-missing-files", file_check=True)
+    r = run_tool("--source-db", src_db, "--settings-dir", settings)  # --force default
     assert r.returncode == 0, r.stderr
-    assert "WARNING" in r.stdout
 
 
 def test_dry_run_reports_missing_files(dst_env, src_db, tmp_path):
@@ -447,24 +445,24 @@ def test_dry_run_reports_missing_files(dst_env, src_db, tmp_path):
     music.mkdir()
     make_dst_db(dst, directory=str(music))  # keine Dateien -> alle fehlen
     r = run_tool("--source-db", src_db, "--settings-dir", settings,
-                 "--dry-run", file_check=True)
+                 "--dry-run", force=False)
     assert r.returncode == 0, r.stderr
     assert "do not exist" in r.stdout
     assert not (settings / "backups").exists()
 
 
 def test_version():
-    r = run_tool("--version", skip_mixxx_check=False)
+    r = run_tool("--version", force=False)
     assert r.returncode == 0
-    assert "mixxx-migrator 1.1.0" in r.stdout
+    assert "mixxx-migrator 2.0.0" in r.stdout
 
 
 def test_help_localized():
-    r_en = run_tool("--help", lang="en", skip_mixxx_check=False)
+    r_en = run_tool("--help", lang="en", force=False)
     assert "Sync a Mixxx database" in r_en.stdout
-    r_de = run_tool("--help", lang="de", skip_mixxx_check=False)
+    r_de = run_tool("--help", lang="de", force=False)
     assert "Mixxx-Datenbank von Rechner B" in r_de.stdout
-    r_fr = run_tool("--help", lang="fr", skip_mixxx_check=False)
+    r_fr = run_tool("--help", lang="fr", force=False)
     assert "base de données Mixxx de la machine B" in r_fr.stdout
 
 
@@ -598,8 +596,10 @@ def test_reverse_schema_mismatch_aborts(local_env, central_db):
     conn.execute("UPDATE settings SET value = '39' WHERE name = 'mixxx.schema.version'")
     conn.commit()
     conn.close()
+    # mtime zurücksetzen, damit der mtime-Check nicht vor dem Schema-Check greift
+    os.utime(central_db, (1_700_000_000, 1_700_000_000))
     before = central_db.read_bytes()
-    r = run_tool("--reverse", "--source-db", central_db, "--settings-dir", settings)
+    r = run_tool("--reverse", "--source-db", central_db, "--settings-dir", settings, force=False)
     assert r.returncode == 5
     assert "Schema mismatch" in r.stderr
     assert central_db.read_bytes() == before
@@ -624,10 +624,10 @@ def test_reverse_missing_local_db(central_db, tmp_path):
 
 def test_reverse_skips_file_check(local_env, central_db):
     """Im Reverse-Modus wird keine Datei-Existenz geprüft (zentrale Pfade
-    existieren auf diesem Rechner nicht) - auch nicht mit --check-files-exist."""
+    existieren auf diesem Rechner nicht) - auch nicht bei eingeschalteten Checks."""
     settings, _ = local_env
     r = run_tool("--reverse", "--source-db", central_db, "--settings-dir", settings,
-                 file_check=True)
+                 force=False)
     assert r.returncode == 0, r.stderr
 
 
@@ -693,8 +693,93 @@ def test_reverse_mixxx_running_aborts(local_env, central_db, fake_mixxx):
     settings, _ = local_env
     before = central_db.read_bytes()
     r = run_tool("--reverse", "--source-db", central_db, "--settings-dir", settings,
-                 skip_mixxx_check=False)  # Prüfung default an
+                 force=False)  # Prüfungen default an
     assert r.returncode == 6
     assert "Mixxx is still running" in r.stderr
     assert central_db.read_bytes() == before
     assert not (central_db.parent / "backups").exists()
+
+
+# ---------------------------------------------------------------------------
+# mtime-Check (Exit-Code 8) und --force
+# ---------------------------------------------------------------------------
+
+
+def test_mtime_forward_target_newer_aborts(dst_env, src_db):
+    """Vorwärts: lokale Ziel-DB neuer als Quelle -> Abbruch mit Exit 8."""
+    settings, dst = dst_env
+    future = time.time() + 3600
+    os.utime(dst, (future, future))
+    before = dst.read_bytes()
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, force=False)
+    assert r.returncode == 8
+    assert "is newer than" in r.stderr
+    assert dst.read_bytes() == before
+    assert not (settings / "backups").exists()
+
+
+def test_mtime_forward_source_newer_ok(dst_env, src_db, tmp_path):
+    settings, dst = dst_env
+    music = tmp_path / "music"
+    music.mkdir()
+    make_music_files(src_db, music)
+    make_dst_db(dst, directory=str(music))
+    now = time.time()
+    os.utime(src_db, (now + 3600, now + 3600))  # Quelle neuer -> Sync erlaubt
+    os.utime(dst, (now - 3600, now - 3600))
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, force=False)
+    assert r.returncode == 0, r.stderr
+
+
+def test_mtime_equal_mtime_ok(dst_env, src_db):
+    """Gleiche mtimes -> Sync erlaubt (dry-run, damit die Datei-Prüfung nicht greift)."""
+    settings, dst = dst_env
+    same = 1_700_000_000
+    os.utime(src_db, (same, same))
+    os.utime(dst, (same, same))
+    r = run_tool("--source-db", src_db, "--settings-dir", settings, "--dry-run", force=False)
+    assert r.returncode == 0, r.stderr
+
+
+def test_force_skips_mtime_check(dst_env, src_db):
+    settings, dst = dst_env
+    future = time.time() + 3600
+    os.utime(dst, (future, future))  # Ziel neuer, aber --force (default in run_tool)
+    r = run_tool("--source-db", src_db, "--settings-dir", settings)
+    assert r.returncode == 0, r.stderr
+
+
+def test_mtime_reverse_central_newer_aborts(local_env, central_db):
+    """Reverse: zentrale Datei neuer als lokale DB -> Abbruch mit Exit 8."""
+    settings, local = local_env
+    now = time.time()
+    os.utime(central_db, (now + 3600, now + 3600))
+    os.utime(local, (now, now))
+    before = central_db.read_bytes()
+    r = run_tool("--reverse", "--source-db", central_db, "--settings-dir", settings,
+                 force=False)
+    assert r.returncode == 8
+    assert "is newer than" in r.stderr
+    assert central_db.read_bytes() == before
+    assert not (central_db.parent / "backups").exists()
+
+
+def test_mtime_reverse_local_newer_ok(local_env, central_db):
+    """Reverse: lokale DB neuer als zentrale -> normaler Fall, Sync erlaubt."""
+    settings, local = local_env
+    now = time.time()
+    os.utime(local, (now + 3600, now + 3600))
+    os.utime(central_db, (now, now))
+    r = run_tool("--reverse", "--source-db", central_db, "--settings-dir", settings,
+                 force=False)
+    assert r.returncode == 0, r.stderr
+    assert dump_db(central_db) == dump_db(local)
+
+
+def test_force_in_config_allows_schema_mismatch(dst_env, src_db, tmp_path):
+    settings, dst = dst_env
+    make_dst_db(dst, schema_version="39")
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(f'settings_dir = "{settings}"\nsource_db = "{src_db}"\nforce = true\n')
+    r = run_tool("--config", cfg, force=False)  # force kommt aus der Config
+    assert r.returncode == 0, r.stderr

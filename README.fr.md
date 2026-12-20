@@ -39,22 +39,26 @@ mapping de chemins, vérifications, ...), voir Configuration ci-dessous, ou copi
 **Mixxx ne doit pas être en cours d'exécution pendant que cet outil tourne** —
 Mixxx écrase la base de données en quittant et annulerait le résultat de la
 synchronisation. Par défaut, l'outil vérifie si un processus nommé `mixxx` est en
-cours d'exécution et s'interrompt avec le code de sortie 6
-(`check_mixxx_running = false` ou `--no-check-mixxx-running` désactive la
+cours d'exécution et s'interrompt avec le code de sortie 6 (`--force` ignore la
 vérification).
 
 ## Déroulement
 
-1. Vérification qu'un processus `mixxx` est en cours (par défaut oui, code de
+1. **Vérification mtime** (par défaut oui, code de sortie 8) : le fichier à
+   écraser ne doit pas être plus récent que le fichier entrant, sinon il contient
+   des modifications non synchronisées. Forward : la BD locale ne doit pas être
+   plus récente que `--source-db`. Reverse : le fichier central ne doit pas être
+   plus récent que la BD locale.
+2. Vérification qu'un processus `mixxx` est en cours (par défaut oui, code de
    sortie 6 si oui).
-2. La BD cible `<settings_dir>/<db_filename>` sur A est ouverte en lecture seule ;
+3. La BD cible `<settings_dir>/<db_filename>` sur A est ouverte en lecture seule ;
    les chemins cibles corrects (`SELECT directory FROM directories`) et la version
    de schéma y sont lus.
-3. La BD source (B) est ouverte en lecture seule ; la version de schéma et les
+4. La BD source (B) est ouverte en lecture seule ; la version de schéma et les
    répertoires source sont lus. **Si les versions de schéma
    (`mixxx.schema.version`) ne correspondent pas, l'outil s'interrompt (code de
    sortie 5).**
-4. Le mapping de chemins source -> cible est calculé (auto-détection ou `path_map`
+5. Le mapping de chemins source -> cible est calculé (auto-détection ou `path_map`
    explicite).
 5. Une copie de travail cohérente de la BD source est créée ; dans une seule
    transaction, les éléments suivants sont réécrits :
@@ -70,11 +74,10 @@ vérification).
    `PRAGMA foreign_key_check` avant/après la réécriture (ne doit pas introduire de
    nouvelles violations).
 6. **Vérification de l'existence des fichiers** (par défaut oui, code de sortie 7 si
-   des fichiers manquent) : chaque `track_locations.location` réécrit est vérifié
-   par rapport au système de fichiers local — la musique doit déjà être
-   synchronisée à ce moment (p. ex. via Syncthing). `--allow-missing-files`
-   rétrograde cela en avertissement ; `--no-check-files-exist` désactive la
-   vérification.
+   des fichiers manquent ; mode forward uniquement) : chaque
+   `track_locations.location` réécrit est vérifié par rapport au système de
+   fichiers local — la musique doit déjà être synchronisée à ce moment
+   (p. ex. via Syncthing).
 7. Une sauvegarde de la BD cible existante est écrite vers
    `<settings_dir>/backups/<db_filename>.<horodatage UTC>.bak` ; les sauvegardes
    les plus anciennes sont supprimées jusqu'à ce qu'il n'en reste que `keep_backups`.
@@ -83,6 +86,30 @@ vérification).
 
 La synchronisation des fichiers de la musique et de la BD de B vers A (p. ex.
 Syncthing) ne fait **pas** partie de cet outil.
+
+## Vérifications de sécurité et --force
+
+Par défaut, l'outil s'interrompt à la première vérification de sécurité échouée :
+
+| Vérification | Code de sortie | Ignorée par `--force` |
+|---|---|---|
+| mtime : le fichier à écraser ne doit pas être plus récent que le fichier entrant | 8 | oui |
+| les versions de schéma de la source et de la cible doivent correspondre | 5 | oui |
+| aucun processus `mixxx` ne doit être en cours | 6 | oui |
+| tous les fichiers de morceaux réécrits doivent exister localement (mode forward uniquement) | 7 | oui |
+
+`--force` (config : `force = true`) ignore les quatre vérifications. Les erreurs
+structurelles (fichiers manquants, mapping de chemins ambigu, verrou,
+`integrity_check`, régression FK) ne sont jamais ignorées, tout comme le pin
+explicite `expected_schema_version`. La vérification mtime est toujours active et
+ne peut être ignorée que par `--force` ; elle suppose que l'outil de synchro
+conserve les dates de modification (Syncthing oui, Dropbox pas fiablement) et
+que les horloges des machines sont synchronisées.
+
+Depuis la 2.0.0, les interrupteurs de vérification individuels
+(`--allow-schema-mismatch`, `--no-check-mixxx-running`, `--no-check-files-exist`,
+`--allow-missing-files` et leurs clés de config) n'existent plus — utilisez
+`--force`.
 
 ## Sync reverse : base centrale dans un dossier synchronisé
 
@@ -146,11 +173,8 @@ Voir `mixxx-migrator.example.toml` pour toutes les options :
 | `keep_backups` | `5` | nombre de sauvegardes à conserver |
 | `dry_run` | `false` | afficher uniquement, ne rien écrire |
 | `reverse` | `false` | copier la BD locale (avec sauvegarde) par-dessus le fichier central `--source-db` (les chemins sont réajustés au prochain sync forward) |
-| `expected_schema_version` | – | version de schéma requise des deux BD |
-| `allow_schema_mismatch` | `false` | continuer malgré un écart de schéma |
-| `check_mixxx_running` | `true` | interrompre si un processus `mixxx` est en cours |
-| `check_files_exist` | `true` | interrompre si les fichiers de morceaux réécrits n'existent pas localement |
-| `allow_missing_files` | `false` | n'avertir que si des fichiers de morceaux manquent |
+| `expected_schema_version` | – | version de schéma requise des deux BD (non ignorée par `force`) |
+| `force` | `false` | ignorer toutes les vérifications de sécurité (mtime, écart de schéma, existence des fichiers, mixxx en cours) |
 | `path_map` | `{}` | mappings de préfixes explicites `"<ancien>" = "<nouveau>"`, le préfixe le plus long gagne |
 
 ### Mapping automatique
@@ -172,6 +196,7 @@ l'outil s'interrompt avec le code de sortie 3.
 | 5 | écart de version de schéma |
 | 6 | Mixxx est encore en cours d'exécution (vérification active) |
 | 7 | fichiers de morceaux manquants localement (vérification d'existence active) |
+| 8 | le fichier cible est plus récent que le fichier source (vérification mtime) |
 
 ## Tests
 
