@@ -1,0 +1,77 @@
+name: release
+
+# Builds the deb (Linux) and the Windows installer and attaches both to the
+# GitHub release. Flow: create the release first (UI or `gh release create v2.0.0`),
+# publishing it triggers this workflow. `prereleased` is included so that a
+# pre-release (test release) triggers the build as well.
+# workflow_dispatch allows a manual test run without any release; then the
+# artifacts are only uploaded as workflow artifacts (actions/upload-artifact).
+
+on:
+  release:
+    types: [published, prereleased]
+  workflow_dispatch:
+
+permissions:
+  contents: write  # attach assets to the release via gh release upload
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Tag must match VERSION in mixxx-migrator.py
+        if: github.event_name == 'release'
+        run: |
+          v="$(python3 mixxx-migrator.py --version | awk '{print $2}')"
+          if [ "$GITHUB_REF_NAME" != "v$v" ]; then
+            echo "tag $GITHUB_REF_NAME does not match version $v in mixxx-migrator.py"
+            exit 1
+          fi
+
+  deb:
+    needs: check-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build deb package
+        run: packaging/build-deb.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mixxx-migrator-deb
+          path: packaging/mixxx-migrator_*_all.deb
+      - name: Attach deb to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$GITHUB_REF_NAME" packaging/mixxx-migrator_*_all.deb --clobber
+
+  windows:
+    needs: check-version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install PyInstaller
+        run: pip install pyinstaller
+      - name: Install Inno Setup 6
+        run: choco install innosetup -y
+      - name: Build Windows installer
+        run: packaging\build-windows.bat
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mixxx-migrator-windows-installer
+          path: packaging\build\Output\mixxx-migrator-setup-*.exe
+      - name: Attach installer to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$GITHUB_REF_NAME" packaging/build/Output/mixxx-migrator-setup-*.exe --clobber
