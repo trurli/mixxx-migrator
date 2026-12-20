@@ -50,7 +50,7 @@ jobs:
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$GITHUB_REF_NAME" packaging/mixxx-migrator_*_all.deb --clobber
+        run: gh release upload "${{ github.event.release.tag_name }}" packaging/mixxx-migrator_*_all.deb --clobber
 
   windows:
     needs: check-version
@@ -74,4 +74,4 @@ jobs:
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$GITHUB_REF_NAME" packaging/build/Output/mixxx-migrator-setup-*.exe --clobber
+        run: gh release upload "${{ github.event.release.tag_name }}" packaging/build/Output/mixxx-migrator-setup-*.exe --clobber
