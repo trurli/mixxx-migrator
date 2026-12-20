@@ -43,10 +43,11 @@ import os
 import shutil
 import sqlite3
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 
 EXIT_OK = 0
 EXIT_CONFIG = 2      # config/path errors, missing files
@@ -56,6 +57,7 @@ EXIT_SCHEMA = 5      # schema version mismatch
 EXIT_MIXXX_RUNNING = 6  # a mixxx process is still running
 EXIT_FILES_MISSING = 7  # track files do not exist on this machine
 EXIT_MTIME = 8          # the file to be overwritten is newer than the incoming file
+EXIT_DEPLOY = 9         # target file could not be replaced (locked/open, e.g. WinError 5 on Windows)
 
 DEFAULTS = {
     "language": "auto",  # "auto" = from LANG/LC_* env, or "en"/"de"/"fr"
@@ -132,6 +134,8 @@ MESSAGES = {
         "backup_deleted": "Old backup deleted: {name}",
         "backup_created": "Backup created: {path}",
         "deployed": "New database deployed: {target}",
+        "deploy_retry": "File still locked, retry {attempt}/{attempts} ...",
+        "deploy_failed": "Could not replace {target}: {exc}. On Windows this usually means the file is still open in another process (e.g. Mixxx, antivirus, search indexer) - close it and run again.",
         "reverse_mode": "Reverse mode: copying local database {src} over central database {dst}.",
         "reverse_dry_run": "Dry-Run (reverse): {src} ({src_bytes} bytes, {tracks} track_locations) would replace {dst} ({dst_bytes} bytes).",
         "reverse_deployed": "Central database updated (reverse sync): {target}",
@@ -203,6 +207,8 @@ MESSAGES = {
         "backup_deleted": "Altes Backup gelöscht: {name}",
         "backup_created": "Backup angelegt: {path}",
         "deployed": "Neue Datenbank eingespielt: {target}",
+        "deploy_retry": "Datei noch gesperrt, Versuch {attempt}/{attempts} ...",
+        "deploy_failed": "Konnte {target} nicht ersetzen: {exc}. Unter Windows ist die Datei meist noch in einem anderen Prozess geöffnet (z. B. Mixxx, Antivirus, Suchindexer) - beenden Sie diesen und starten Sie erneut.",
         "reverse_mode": "Reverse-Modus: lokale Datenbank {src} wird über die zentrale Datenbank {dst} kopiert.",
         "reverse_dry_run": "Dry-Run (Reverse): {src} ({src_bytes} Bytes, {tracks} track_locations) würde {dst} ({dst_bytes} Bytes) ersetzen.",
         "reverse_deployed": "Zentrale Datenbank aktualisiert (Reverse-Sync): {target}",
@@ -274,6 +280,8 @@ MESSAGES = {
         "backup_deleted": "Ancienne sauvegarde supprimée : {name}",
         "backup_created": "Sauvegarde créée : {path}",
         "deployed": "Nouvelle base de données déployée : {target}",
+        "deploy_retry": "Fichier encore verrouillé, tentative {attempt}/{attempts} ...",
+        "deploy_failed": "Impossible de remplacer {target} : {exc}. Sous Windows, le fichier est généralement encore ouvert dans un autre processus (p. ex. Mixxx, antivirus, indexeur de recherche) - fermez-le et réessayez.",
         "reverse_mode": "Mode reverse : copie de la base locale {src} par-dessus la base centrale {dst}.",
         "reverse_dry_run": "Dry-Run (reverse) : {src} ({src_bytes} octets, {tracks} track_locations) remplacerait {dst} ({dst_bytes} octets).",
         "reverse_deployed": "Base centrale mise à jour (sync reverse) : {target}",
@@ -668,14 +676,35 @@ def rotate_backups(backup_dir, db_filename, keep):
         log(t("backup_deleted", name=oldest.name))
 
 
+def _with_lock_retry(fn, attempts=5, delay=0.25):
+    """Runs fn(), retrying on PermissionError.
+
+    On Windows, replacing or deleting a file fails with WinError 5 (access
+    denied) while any handle to it is still open: permanently if a SQLite
+    connection is open (SQLite opens files without FILE_SHARE_DELETE), briefly
+    also by antivirus or the search indexer.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return fn()
+        except PermissionError:
+            if attempt == attempts:
+                raise
+            debug(t("deploy_retry", attempt=attempt, attempts=attempts))
+            time.sleep(delay)
+
+
 def deploy(work_path, target):
     """Atomically replaces the target file; cleans up any -wal/-shm sidecars."""
     for suffix in ("-wal", "-shm"):
         side = Path(str(target) + suffix)
         if side.exists():
-            side.unlink()
+            _with_lock_retry(side.unlink)
             debug(t("sidecar_removed", name=side.name))
-    os.replace(work_path, target)
+    try:
+        _with_lock_retry(lambda: os.replace(work_path, target))
+    except OSError as exc:
+        raise SyncError(t("deploy_failed", target=target, exc=exc), EXIT_DEPLOY)
     if os.name == "posix":
         # fsync the directory so the rename is durable; not possible on Windows
         fd = os.open(target.parent, os.O_RDONLY)
@@ -931,6 +960,9 @@ def run(cfg, source, target):
         check_schema_version(src, dst, cfg["expected_schema_version"],
                              cfg["force"], label_src, label_dst, reverse)
         if reverse:
+            # Release the handle on the central file before run_reverse()
+            # replaces it (on Windows os.replace fails while a handle is open)
+            dst.close()
             return run_reverse(cfg, src, source, target)
 
         src_dirs = get_directories(src, label_src)
@@ -982,6 +1014,12 @@ def run(cfg, source, target):
             work.commit()
         finally:
             work.close()
+
+        # Close the read-only connections before deploy(): on Windows,
+        # os.replace() on the target fails with WinError 5 while any handle
+        # to it is still open (SQLite opens files without FILE_SHARE_DELETE).
+        src.close()
+        dst.close()
 
         for old, s in stats.items():
             log(t("rewritten", n_dirs=s["directories"], n_tracks=s["tracks"],

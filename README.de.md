@@ -184,6 +184,7 @@ bricht das Tool mit Exit-Code 3 ab.
 | 6 | Mixxx läuft noch (Prüfung aktiv) |
 | 7 | Track-Dateien fehlen lokal (Existenz-Prüfung aktiv) |
 | 8 | Zieldatei ist neuer als die Quelldatei (mtime-Prüfung) |
+| 9 | Zieldatei konnte nicht ersetzt werden (gesperrt/ geöffnet, z. B. WinError 5 unter Windows) |
 
 ## Tests
 

@@ -197,6 +197,7 @@ l'outil s'interrompt avec le code de sortie 3.
 | 6 | Mixxx est encore en cours d'exécution (vérification active) |
 | 7 | fichiers de morceaux manquants localement (vérification d'existence active) |
 | 8 | le fichier cible est plus récent que le fichier source (vérification mtime) |
+| 9 | le fichier cible n'a pas pu être remplacé (verrouillé/ouvert, p. ex. WinError 5 sous Windows) |
 
 ## Tests
 

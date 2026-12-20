@@ -182,6 +182,7 @@ both sides and no `path_map`, the tool aborts with exit code 3.
 | 6 | Mixxx is still running (check enabled) |
 | 7 | track files missing locally (existence check enabled) |
 | 8 | target file is newer than the source file (mtime check) |
+| 9 | target file could not be replaced (locked/open, e.g. WinError 5 on Windows) |
 
 ## Tests
 

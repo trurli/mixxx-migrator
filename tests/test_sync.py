@@ -783,3 +783,86 @@ def test_force_in_config_allows_schema_mismatch(dst_env, src_db, tmp_path):
     cfg.write_text(f'settings_dir = "{settings}"\nsource_db = "{src_db}"\nforce = true\n')
     r = run_tool("--config", cfg, force=False)  # force kommt aus der Config
     assert r.returncode == 0, r.stderr
+
+
+def test_deploy_retries_on_permission_error(monkeypatch, tmp_path):
+    """WinError 5 (file locked) is retried; on success the target is replaced."""
+    m = import_tool()
+    work = tmp_path / ".db.work.1"
+    work.write_bytes(b"new")
+    target = tmp_path / "mixxxdb.sqlite"
+    target.write_bytes(b"old")
+
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def flaky(a, b):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise PermissionError(5, "Access denied")
+        return real_replace(a, b)
+
+    monkeypatch.setattr(m.os, "replace", flaky)
+    monkeypatch.setattr(m.time, "sleep", lambda s: None)
+    m.deploy(work, target)
+    assert target.read_bytes() == b"new"
+    assert calls["n"] == 3
+
+
+def test_deploy_raises_sync_error_when_locked(monkeypatch, tmp_path):
+    """Persistent lock -> SyncError with exit code 9, target and work file untouched."""
+    m = import_tool()
+    work = tmp_path / ".db.work.1"
+    work.write_bytes(b"new")
+    target = tmp_path / "mixxxdb.sqlite"
+    target.write_bytes(b"old")
+
+    def always_locked(a, b):
+        raise PermissionError(5, "Access denied")
+
+    monkeypatch.setattr(m.os, "replace", always_locked)
+    monkeypatch.setattr(m.time, "sleep", lambda s: None)
+    with pytest.raises(m.SyncError) as exc:
+        m.deploy(work, target)
+    assert exc.value.code == m.EXIT_DEPLOY == 9
+    assert target.read_bytes() == b"old"
+    assert work.exists()
+
+
+def test_run_closes_db_handles_before_deploy(monkeypatch, dst_env, src_db):
+    """run() must close the read-only connections before deploy(): on Windows
+    os.replace() on the target fails with WinError 5 while a handle is open."""
+    m = import_tool()
+    settings, dst = dst_env
+    cfg = {
+        "reverse": False, "settings_dir": settings, "db_filename": "mixxxdb.sqlite",
+        "force": True, "dry_run": False, "path_map": {},
+        "expected_schema_version": None, "keep_backups": 3,
+    }
+    opened = []
+    real_connect_ro = m.connect_ro
+
+    def tracking_connect_ro(path):
+        conn = real_connect_ro(path)
+        opened.append(conn)
+        return conn
+
+    def is_open(conn):
+        try:
+            conn.execute("SELECT 1")
+            return True
+        except sqlite3.ProgrammingError:
+            return False
+
+    states_at_deploy = {}
+    real_deploy = m.deploy
+
+    def spy_deploy(work_path, target):
+        states_at_deploy["open"] = [is_open(c) for c in opened]
+        return real_deploy(work_path, target)
+
+    monkeypatch.setattr(m, "connect_ro", tracking_connect_ro)
+    monkeypatch.setattr(m, "deploy", spy_deploy)
+    assert m.run(cfg, src_db, dst) == 0
+    assert opened, "connect_ro was not used"
+    assert not any(states_at_deploy["open"]), "a DB handle was still open at deploy()"
