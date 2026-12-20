@@ -47,7 +47,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 
 EXIT_OK = 0
 EXIT_CONFIG = 2      # config/path errors, missing files
