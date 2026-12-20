@@ -16,8 +16,11 @@ mkdir -p "$PKGROOT/DEBIAN" "$PKGROOT/usr/bin" "$PKGROOT/usr/share/doc/mixxx-migr
 
 install -m 755 mixxx-migrator.py "$PKGROOT/usr/bin/mixxx-migrator"
 install -m 644 LICENSE "$PKGROOT/usr/share/doc/mixxx-migrator/copyright"
-install -m 644 mixxx-migrator.example.toml \
-    "$PKGROOT/usr/share/doc/mixxx-migrator/mixxx-migrator.example.toml"
+# Doku nach Debian-Konvention: alles gepackt (.gz), nur copyright bleibt lesbar
+for f in README.md README.de.md README.fr.md mixxx-migrator.example.toml; do
+    gzip -9 -c "$f" > "$PKGROOT/usr/share/doc/mixxx-migrator/$f.gz"
+    chmod 644 "$PKGROOT/usr/share/doc/mixxx-migrator/$f.gz"
+done
 
 cat > "$PKGROOT/DEBIAN/control" <<EOF
 Package: mixxx-migrator
